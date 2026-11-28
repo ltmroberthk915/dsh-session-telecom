@@ -219,6 +219,43 @@ test('factory 产出的模块面满足客户端插件契约，apply 只注册不
   );
 });
 
+test('通用设置从宿主读取确认框默认值，通过同一槽位写回，并显示保存失败', async () => {
+  const { registrations } = await loadBundle();
+  const react = { ...ReactStub, useEffect(setup) {
+    const index = hookIndex++;
+    if (!hookSlots[index]) { hookSlots[index] = true; setup(); }
+  } };
+  const client = registrations[0].factory(name => name === 'react' ? react : factoryRequire(name));
+  const registered = [], calls = [];
+  let saved = false, fail = false;
+  const ctx = makeCtx(registered, []);
+  ctx.connection.rpc.call = async (channel, method, payload) => {
+    calls.push([channel, method]);
+    if (method === 'restart/set-preferences') {
+      if (fail) throw Error('save failed');
+      saved = payload.preferRestart;
+    }
+    return { ok: true, value: { available: true, preferRestart: saved } };
+  };
+  client.apply(ctx);
+  const row = registered.find(({ entry }) => entry.name === 'settings.general.item' && entry.id === 'session-telecom-restart');
+  const props = row.entry.inject();
+  const render = () => { hookIndex = 0; return row.component(props); };
+  hookSlots = [];
+  assert.equal(render(), null);
+  await new Promise(resolve => setImmediate(resolve));
+  const select = () => render().props.children[0].props.children[1];
+  assert.equal(select().props.value, 'stay');
+  await select().props.onChange({ target: { value: 'restart' } });
+  assert.equal(select().props.value, 'restart');
+  fail = true;
+  await select().props.onChange({ target: { value: 'stay' } });
+  assert.equal(select().props.value, 'restart');
+  assert.equal(render().props.children[2].props.role, 'alert');
+  assert.deepEqual(calls.map(call => call[1]), ['restart/preferences', 'restart/set-preferences', 'restart/set-preferences']);
+  assert.ok(calls.every(call => call[0] === '/dsh-session-telecom'));
+});
+
 test('菜单行：发送消息到会话…点击后关闭菜单并打开模态', async () => {
   const { registrations } = await loadBundle();
   const moduleExports = registrations[0].factory(factoryRequire);

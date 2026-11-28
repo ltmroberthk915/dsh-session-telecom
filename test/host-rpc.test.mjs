@@ -324,7 +324,7 @@ test('host 插件三件套 + 通道常量', () => {
   // 通道名必须满足客户端 assertTarget 的 CHANNEL_PATTERN = /^\/[A-Za-z0-9._~-]+$/
   // （单段、不含 `/`）。写多段会在浏览器侧直接抛 invalid RPC target，请求发不出去。
   assert.match(CHANNEL, /^\/[A-Za-z0-9._~-]+$/, '通道只能是单段路径');
-  assert.deepEqual(Object.values(ENDPOINTS).sort(), ['self/info', 'sessions/list', 'sessions/read', 'sessions/send']);
+  assert.deepEqual(Object.values(ENDPOINTS).sort(), ['restart/preferences', 'restart/set-preferences', 'self/info', 'sessions/list', 'sessions/read', 'sessions/send']);
 });
 
 test('endpointFromPath 只认本通道下的合法段', () => {

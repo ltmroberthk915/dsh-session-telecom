@@ -57,6 +57,10 @@ var TOAST_LAYER_ID = "dsh-session-telecom-toasts";
 var TOAST_HOLD_SUCCESS_MS = 1800;
 var TOAST_HOLD_ERROR_MS = 4200;
 var ZH = {
+  "restart.title": "有其他活动会话时重启 DSH",
+  "restart.detail": "每次都会弹窗确认。选择弹窗默认聚焦的按钮。",
+  "restart.stay": "本次不重启",
+  "restart.go": "仍然重启",
   "menu.sendMessage": "发送消息到会话…",
   "toast.openFailed": "打开发送消息窗口失败",
   "toast.sent": "已投递到 {title}",
@@ -94,6 +98,10 @@ var ZH = {
   "error.gateway": "宿主网关错误"
 };
 var EN = {
+  "restart.title": "Restart DSH while other chats are active",
+  "restart.detail": "Choose the initially focused button in the confirmation dialog.",
+  "restart.stay": "Skip this restart",
+  "restart.go": "Restart anyway",
   "menu.sendMessage": "Send message to session…",
   "toast.openFailed": "Could not open the send-message dialog",
   "toast.sent": "Delivered to {title}",
@@ -574,6 +582,40 @@ function SendMessageMenuItem(props) {
     /* @__PURE__ */ React.createElement("span", { className: "dstk-menu-label" }, label)
   ));
 }
+function RestartSettings({ rpc, t }) {
+  const [preferences, setPreferences] = React.useState(null);
+  const [error, setError] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  React.useEffect(() => {
+    let mounted = true;
+    callRpc(rpc, "restart/preferences", {}).then(
+      (value) => {
+        if (mounted) setPreferences(value);
+      },
+      (reason) => {
+        if (mounted) setError(describeError(reason));
+      }
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [rpc]);
+  if (!preferences?.available && !error) return null;
+  const label = (key) => pickLabel(t, key, ZH[key]);
+  async function save(event) {
+    const preferRestart = event.target.value === "restart";
+    setSaving(true);
+    setError("");
+    try {
+      setPreferences(await callRpc(rpc, "restart/set-preferences", { preferRestart }));
+    } catch (reason) {
+      setError(describeError(reason));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return /* @__PURE__ */ React.createElement("div", { style: { paddingBlock: 12 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", null, label("restart.title")), /* @__PURE__ */ React.createElement("select", { disabled: saving || !preferences?.available, value: preferences?.preferRestart ? "restart" : "stay", onChange: save }, /* @__PURE__ */ React.createElement("option", { value: "stay" }, label("restart.stay")), /* @__PURE__ */ React.createElement("option", { value: "restart" }, label("restart.go")))), /* @__PURE__ */ React.createElement("small", null, label("restart.detail")), error && /* @__PURE__ */ React.createElement("div", { role: "alert" }, error));
+}
 function SendMessageHost(props) {
   const snapshot = React.useSyncExternalStore(subscribeDialog, getDialogSnapshot, getDialogSnapshot);
   if (snapshot.open !== true) return null;
@@ -936,6 +978,13 @@ function apply(ctx) {
     SendMessageHost,
     "send message dialog"
   );
+  registerEntry("settings.general.item", {
+    id: "session-telecom-restart",
+    order: 70,
+    locale: LOCALE_NS,
+    registrant: REGISTRANT,
+    inject: () => ({ rpc })
+  }, RestartSettings, "desktop restart settings");
 }
 
     return module.exports;
