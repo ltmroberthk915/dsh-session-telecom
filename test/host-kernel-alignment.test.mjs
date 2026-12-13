@@ -71,10 +71,12 @@ function stubCtx({ parentId = 'p', parentLive = true, ownership = 'owned' } = {}
 }
 
 test('hasSessionSubagentOwner 与内核 hasApiSessionSubagentOwner 在同一组输入上逐例一致', { skip }, () => {
+  // 0.3 仅检查 header.origin，并从 AgentRegistry 移除了 isOwnedBy。
+  const originOnly = kernel.hasApiSessionSubagentOwner.length === 1;
   const cases = [
     { label: 'origin=subagent（冷/热都一样拒）', ctx: stubCtx(), session: { header: { origin: 'subagent' } }, agent: undefined, expected: true },
     { label: 'origin=subagent + live agent', ctx: stubCtx(), session: { header: { origin: 'subagent' } }, agent: { id: 'c' }, expected: true },
-    { label: 'live 子会话被活父拥有', ctx: stubCtx(), session: { header: { parentSession: 'p' } }, agent: { id: 'c' }, expected: true },
+    { label: 'live 子会话被活父拥有', ctx: stubCtx(), session: { header: { parentSession: 'p' } }, agent: { id: 'c' }, expected: !originOnly },
     { label: '冷会话（第三参 undefined）→ 内核返回 false', ctx: stubCtx(), session: { header: { parentSession: 'p' } }, agent: undefined, expected: false },
     { label: 'live 但父不承认所有权', ctx: stubCtx({ ownership: 'free' }), session: { header: { parentSession: 'p' } }, agent: { id: 'c' }, expected: false },
     { label: '父 agent 不 live', ctx: stubCtx({ parentLive: false }), session: { header: { parentSession: 'p' } }, agent: { id: 'c' }, expected: false },
@@ -82,8 +84,10 @@ test('hasSessionSubagentOwner 与内核 hasApiSessionSubagentOwner 在同一组�
     { label: '有 parentSession 但 live 父子关系不成立', ctx: stubCtx(), session: { header: { parentSession: 'other' } }, agent: { id: 'c' }, expected: false },
   ];
   for (const item of cases) {
+    if (originOnly) delete item.ctx.agents.isOwnedBy;
     const mine = hasSessionSubagentOwner(item.ctx, item.session, item.agent);
-    const theirs = kernel.hasApiSessionSubagentOwner(item.ctx, item.session, item.agent);
+    const theirs = originOnly ? kernel.hasApiSessionSubagentOwner(item.session)
+      : kernel.hasApiSessionSubagentOwner(item.ctx, item.session, item.agent);
     assert.equal(mine, theirs, `${item.label}：插件=${mine} 内核=${theirs}`);
     assert.equal(mine, item.expected, `${item.label}：期望 ${item.expected}`);
   }

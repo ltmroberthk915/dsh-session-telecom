@@ -44,7 +44,7 @@ __export(index_exports, {
 module.exports = __toCommonJS(index_exports);
 var React = __toESM(require("react"), 1);
 var name = "dsh-session-telecom";
-var inject = ["slots", "connection"];
+var inject = ["slots", "connection", "locale"];
 var RPC_CHANNEL = "/dsh-session-telecom";
 var LOCALE_NS = "dsh-session-telecom";
 var REGISTRANT = "dsh-session-telecom";
@@ -61,6 +61,11 @@ var ZH = {
   "restart.detail": "每次都会弹窗确认。选择弹窗默认聚焦的按钮。",
   "restart.stay": "本次不重启",
   "restart.go": "仍然重启",
+  "recovery.title": "崩溃后继续工作",
+  "recovery.detail": "桌面异常退出后，自动继续中断的会话。每次续跑都会调用模型。",
+  "recovery.native": "由官方「会话续跑」管理，本插件不会重复唤醒会话。",
+  "recovery.on": "自动继续",
+  "recovery.off": "关闭",
   "menu.sendMessage": "发送消息到会话…",
   "toast.openFailed": "打开发送消息窗口失败",
   "toast.sent": "已投递到 {title}",
@@ -102,6 +107,11 @@ var EN = {
   "restart.detail": "Choose the initially focused button in the confirmation dialog.",
   "restart.stay": "Skip this restart",
   "restart.go": "Restart anyway",
+  "recovery.title": "Resume work after a crash",
+  "recovery.detail": "Continue interrupted chats after an unexpected exit. Each continuation makes a model call.",
+  "recovery.native": "DSH Session Auto Resume manages interrupted chats. This plugin skips duplicate requests.",
+  "recovery.on": "Resume automatically",
+  "recovery.off": "Off",
   "menu.sendMessage": "Send message to session…",
   "toast.openFailed": "Could not open the send-message dialog",
   "toast.sent": "Delivered to {title}",
@@ -602,19 +612,36 @@ function RestartSettings({ rpc, t }) {
   }, [rpc]);
   if (!preferences?.available && !error) return null;
   const label = (key) => pickLabel(t, key, ZH[key]);
-  async function save(event) {
-    const preferRestart = event.target.value === "restart";
+  async function save(change) {
     setSaving(true);
     setError("");
     try {
-      setPreferences(await callRpc(rpc, "restart/set-preferences", { preferRestart }));
+      setPreferences(await callRpc(rpc, "restart/set-preferences", change));
     } catch (reason) {
       setError(describeError(reason));
     } finally {
       setSaving(false);
     }
   }
-  return /* @__PURE__ */ React.createElement("div", { style: { paddingBlock: 12 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", null, label("restart.title")), /* @__PURE__ */ React.createElement("select", { disabled: saving || !preferences?.available, value: preferences?.preferRestart ? "restart" : "stay", onChange: save }, /* @__PURE__ */ React.createElement("option", { value: "stay" }, label("restart.stay")), /* @__PURE__ */ React.createElement("option", { value: "restart" }, label("restart.go")))), /* @__PURE__ */ React.createElement("small", null, label("restart.detail")), error && /* @__PURE__ */ React.createElement("div", { role: "alert" }, error));
+  return /* @__PURE__ */ React.createElement("div", { style: { paddingBlock: 12 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", null, label("restart.title")), /* @__PURE__ */ React.createElement(
+    "select",
+    {
+      disabled: saving || !preferences?.available,
+      value: preferences?.preferRestart ? "restart" : "stay",
+      onChange: (event) => save({ preferRestart: event.target.value === "restart" })
+    },
+    /* @__PURE__ */ React.createElement("option", { value: "stay" }, label("restart.stay")),
+    /* @__PURE__ */ React.createElement("option", { value: "restart" }, label("restart.go"))
+  )), /* @__PURE__ */ React.createElement("small", null, label("restart.detail")), error && /* @__PURE__ */ React.createElement("div", { role: "alert" }, error), typeof preferences?.recoverCrashes === "boolean" && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", null, label("recovery.title")), !preferences.nativeRecovery && /* @__PURE__ */ React.createElement(
+    "select",
+    {
+      disabled: saving,
+      value: preferences.recoverCrashes ? "on" : "off",
+      onChange: (event) => save({ recoverCrashes: event.target.value === "on" })
+    },
+    /* @__PURE__ */ React.createElement("option", { value: "on" }, label("recovery.on")),
+    /* @__PURE__ */ React.createElement("option", { value: "off" }, label("recovery.off"))
+  )), /* @__PURE__ */ React.createElement("small", null, label(preferences.nativeRecovery ? "recovery.native" : "recovery.detail"))));
 }
 function SendMessageHost(props) {
   const snapshot = React.useSyncExternalStore(subscribeDialog, getDialogSnapshot, getDialogSnapshot);

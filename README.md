@@ -1,6 +1,6 @@
 <p align="center">
   <img src="https://img.shields.io/npm/v/dsh-session-telecom?style=for-the-badge&color=4f46e5" alt="npm version">
-  <img src="https://img.shields.io/badge/DSH-0.2.x-0ea5e9?style=for-the-badge" alt="DSH 0.2.x">
+  <img src="https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x-0ea5e9?style=for-the-badge" alt="DSH 0.2.x / 0.3.x">
   <img src="https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge" alt="MIT">
 </p>
 
@@ -15,11 +15,9 @@
 
 ## 📂 为什么需要它
 
-DSH 的每个会话都属于各自的 workspace / cwd；宿主内置的 `send_message` 只覆盖**有归属关系**的会话——父子 agent、或同一队 teammates。
+DSH 0.3 已提供可选的跨项目发信工具 `session_send_message`。如果你已经知道目标会话 ID，只需发一条普通消息，启用官方工具即可。
 
-两个**不同目录、不同项目**的独立会话之间，模型没有可用的通道：看不到对方的 session ID，也没法给对方发消息。
-
-本插件补的就是这条缝：**按 session ID 寻址，任意两条会话直接对话**——cwd 不同、项目不同，都能像内置通话一样收发。
+如果要先按目录和标题找到目标、查看进度和用量，再决定是否发消息，可以直接从会话右键菜单打开本插件。模型也能通过 `session_telecom` 完成同样的操作。查看历史不会启动目标会话。
 
 ## ✨ 它能做什么
 
@@ -52,30 +50,45 @@ dsh plugin --profile desktop add dsh-session-telecom
 
 ## 重启桌面后继续原会话
 
-在 Windows 打包版 DSH Desktop 中，凡是当前任务需要重启桌面再继续，模型都可以调用 `session_telecom_restart`，用 `text` 写下回来后要做的第一步。升级、配置变更和多轮测试均可使用。
+在 Windows 打包版 DSH Desktop 中，模型先根据本轮实际进度写好重启后的第一条消息，再调用 `session_telecom_restart`。必填的 `text` 最多 8192 个 UTF-8 字节。插件保存原文，重启后用它主动开启原会话的下一轮。
 
 ```json
-{"text":"检查桌面加载的插件版本，然后重跑刚才失败的测试，记录实际结果。"}
+{"text":"安装包已校验。先读取桌面实际加载的插件版本，再重跑上次失败的启动测试，把版本和测试结果记入本次验收。"}
 ```
 
-宿主的 `plugin_manager` 在实际变更后返回 `application: "restart-required"` 时，插件会自动调用同一工具。其他工具可以通过输出定义的 `presentationMeta` 返回 `{ dshRestart: { target: "desktop", resume: true, text: "下一步" } }`。在受支持的 Shell 工具中，指向当前桌面的简单、字面量“停止进程再启动”命令也会被接管。单独终止当前进程或混有其他操作的已识别命令会被拦截并提示调用专用工具。外部脚本、终端交互和未声明的工具应先使用专用工具保存续接点。
+宿主的 `plugin_manager` 报告 `restart-required`，或其他工具通过 `presentationMeta.dshRestart` 请求重启并续接时，插件提示模型编写消息并调用专用工具。其他工具提供的 `text` 只作为编写提示。对当前桌面或 Host 的已识别 Shell 停止命令会被拦截，包括 Windows `pwsh` 中用本段脚本赋值的 PID 调用 `Stop-Process`。
+
+若离线安装程序会在桌面退出后替换文件并重新打开桌面，模型应同时传入实际安装工作进程的 `installerPid`。该进程须在安装命令成功、安装结果通过核验后才以 0 退出。重启助手会在关闭桌面前持有该进程的 Windows 句柄，把实际退出码写入本次请求专属的回执。即使另一个程序提前打开 DSH，原会话也会等到本次安装成功后再收到模型预写的原文。普通重启省略该参数，由插件拉起桌面。
 
 **其他会话正在工作时，桌面会弹出确认框**，列出受影响的会话。默认聚焦「本次不重启」。选择「仍然重启」只对本次列出的会话生效。关闭、按 Esc、两分钟未回答或弹窗不可用都会取消。要更改默认按钮，可在 **设置 → 通用 → 有其他活动会话时重启 DSH** 中选择。每次冲突都需要用户作答。
 
-活动包括正在生成回复、等待下一步或下一轮的消息，以及会话拥有的运行中或停止中的后台作业。发起请求的会话会先收尾，未归属会话的后台作业也会等到结束。插件在退出前再次检查新增的活动会话，保存发起会话后，由进程外助手通过 Windows Restart Manager 请求退出。助手会等旧桌面和 Host 都退出，再按原启动参数拉起桌面。
+活动包括正在生成回复、等待下一步或下一轮的消息，以及会话拥有的运行中或停止中的后台作业。发起请求的会话会先收尾，未归属会话的后台作业也会等到结束。插件在退出前再次检查新增的活动会话，保存发起会话后，由进程外助手通过 Windows Restart Manager 请求退出。普通重启会等旧桌面和 Host 都退出，再按原启动参数拉起桌面。
 
 新 Host 核对原会话、分组、模型和推理等级后，用同一个请求 ID 开启下一轮。恢复消息进入原会话并落盘后，插件清除待办。每个桌面 profile 同时受理一次重启。
 
-交接记录位于当前桌面 profile 的 `state/dsh-session-telecom/`。临时故障会以同一请求 ID 重试，持续失败时保留 `pending.json` 供下次加载恢复。会话已删除或模型选择改变时，原因和交接文字保存在 `last-failure.json`。外部助手遇到退出或启动错误时写入 `supervisor-error.txt`。
+交接记录位于当前桌面 profile 的 `state/dsh-session-telecom/`。等待安装期间会保留 `pending.json`，关闭再打开桌面也会继续等待。投递遇到临时故障时沿用同一请求 ID 重试。安装进程返回非零退出码、助手退出却没有有效回执、旧版本交接缺少安装凭据、会话已删除或模型选择改变时，插件会将原因和原文保存在 `last-failure.json`。外部助手遇到退出或启动错误时写入 `supervisor-error.txt`。
 
-## 🧠 和官方 `send_message` 的关系
+## 崩溃后继续工作
 
-不是替代，是补位：
+在 Windows 打包版桌面的 **设置 → 通用 → 崩溃后继续工作** 中，可以关闭或开启此功能。默认开启。桌面异常退出后，下次启动会向符合条件的会话发送一次继续请求，产生模型调用。恢复时会提示模型先核对已有工作和未完成操作的结果。
 
-- 有归属关系的会话（子代理 / 同队）→ 继续用官方 `send_message`；
-- **互相独立、cwd 不同的会话** → 用本插件，规则与官方一致（运行中下一步、空闲开新轮、多轮平等）。
+- 插件只跟踪启用后开始的普通会话回合。记录位于当前 profile 的 `state/dsh-session-telecom/interrupted/`，只保存会话和回合标识、模型选择及去重信息。正常结束、用户取消、正常退出时会清理相应标记。
+- 恢复前核对会话、回合、分组、模型和推理等级。已归档、有新回合或有排队消息的会话会跳过。恢复回合本身再次崩溃时暂停自动续跑，避免反复调用模型。
+- 启用[官方「会话续跑」](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/session-auto-resume/README.zh.md)后，意外中断由官方策略处理。插件不会更改官方开关、代替用户确认或再发送一次继续请求。
+- 主动重启仍使用预写原文。若同一会话已有重启交接，崩溃恢复不会绕过安装回执。若退出发生在交接回合结束之前且官方已接管，插件会跳过额外投递并在 `last-failure.json` 保留原文。
 
-它补得也克制：只用宿主公开服务，**不安装第二份 DSH 内核**；投递走宿主官方 `sessionController.prompt` 通道，工具级唤醒复用宿主官方 `tools/execute` 中间件——宿主升级不带着插件一起翻车。
+## 🧠 如何选择官方工具和本插件
+
+| 需求 | 推荐方式 |
+| --- | --- |
+| 父子代理、同队成员通信 | 官方 `send_message` |
+| 已知目标 ID，跨项目发送普通消息 | 优先用[官方 `session_send_message`](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/session-control.md)。它默认关闭，未启用时可以用 `session_telecom` 的 `send` |
+| 搜索同一工作目录下的历史事件 | 官方实验性 `@deepseek-ai/dsh-tool-session-query` |
+| 跨目录查找会话、只读查看摘要与用量、显式要求回信或打断当前工具 | `session_telecom` 或右键「发送消息到会话…」 |
+| 桌面异常退出后恢复工作 | 默认由本插件处理。开启官方「会话续跑」时按官方策略执行 |
+| 主动重启桌面、核对安装回执，按预写原文继续指定会话 | Windows 桌面版的 `session_telecom_restart` |
+
+插件沿用宿主的 `sessionController.prompt` 投递消息，保留官方工具的启用状态。两者可共存，同一条消息只选一个工具发送。插件不会再调用官方发信工具补发。
 
 ## 🛡 边界与安全
 
@@ -87,13 +100,19 @@ dsh plugin --profile desktop add dsh-session-telecom
 
 ## 🧪 兼容与开发
 
-- DSH 0.2.x（本机实测 0.2.2-rc.1，Windows / desktop profile）
+- 兼容范围为 `^0.2.0-rc.2 || ^0.3.0-rc.1`。使用 0.2.0-rc.2 和 Windows 桌面版 0.3.0-rc.1 的内核运行回归测试。
 - 桌面重启与原会话续接在 Windows 打包版 DSH Desktop 0.2.2-rc.5 上验收。
 - 运行 `npm ci` 和 `npm test` 可执行回归测试及内核契约对照。
+- 在 Windows 上将 `DSH_NODE_EXECUTABLE` 和 `DSH_TEST_RUNTIME` 分别指向桌面可执行文件和 `resources/app.asar/dsh`，运行 `node scripts/recovery-smoke.mjs`。测试使用临时 profile 和本地模拟模型，每种场景启动三个独立 Host 验证中断、恢复和再次启动。
 - 构建客户端：`npm run build:client`
 
 ## 📝 更新日志
 
+- **1.8.1** 发布适配 DSH 0.3 的版本，更新插件简介和认证说明。Windows 默认启用崩溃恢复，可在「通用设置」关闭。启用官方会话续跑时，插件会将意外中断的会话交给官方处理。
+- **1.8.0** 新增 Windows 桌面崩溃恢复和通用设置开关。识别官方会话续跑、已入队的恢复消息及新回合，避免同一会话重复唤醒。
+- **1.7.0** 适配 DSH 0.3.0-rc.1 的插件版本检查、请求认证、会话投影和工具注册，修复菜单语言服务缺失。支持读取新版收件箱中的消息 ID，等待宿主确认保存后再报告已落盘。保留 0.2 兼容路径。
+- **1.6.1** 离线安装须取得本次安装进程的成功回执才会续接。其他进程提前打开桌面时会等待，安装失败时保留原因和预写原文。
+- **1.6.0** 重启前由模型编写唤醒消息，启动后按原文投递。识别 Windows PowerShell 工具中的 Host 终止命令，支持与负责重新打开桌面的离线安装程序交接。
 - **1.5.0** 将桌面重启续接扩展到任意任务，增加活动会话确认弹窗、按桌面 profile 保存的默认按钮，以及结构化重启请求与 Shell 拦截。
 - **1.4.0** 增加 `session_telecom_restart`，支持外部拉起 Windows 桌面并在发起会话自动继续验收。
 - **1.3.2** —— 文案更新：强调**跨目录 / 跨项目的会话内置通话**；无代码变更。

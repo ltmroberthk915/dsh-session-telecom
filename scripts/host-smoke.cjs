@@ -23,7 +23,11 @@ async function main() {
   const { ctx, shutdown } = await runProfile({ environment: boot.loadLayeredEnv('dsh'), profile: 'probe', resolvedProfile: { profile, installAnchor }, patchFiles: [], args: ['--no-open', '--port', '0'] });
   try {
     const core = await load('dsh-tools');
-    assert.equal(typeof ctx.tools[core.TOOL_RUNTIME_SCHEDULER]?.prepare, 'function', 'Tool registry and agent loop must share the same module instance');
+    if (core.TOOL_RUNTIME_SCHEDULER !== undefined) {
+      assert.equal(typeof ctx.tools[core.TOOL_RUNTIME_SCHEDULER]?.prepare, 'function', 'Tool registry and agent loop must share the same module instance');
+    } else {
+      assert.equal(typeof ctx.tools.setRoot, 'function', 'DSH 0.3 tool registry must be present');
+    }
     for (let retry = 0; retry < 100 && !ctx.tools.get('session_telecom'); retry++) await new Promise(resolve => setTimeout(resolve, 20));
     assert.ok(ctx.tools.get('session_telecom'), 'Model tool must be registered');
     assert.equal(ctx.tools.get('inbox_check'), undefined, 'No mandatory inbox tool from the colliding package');

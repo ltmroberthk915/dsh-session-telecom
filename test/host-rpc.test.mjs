@@ -480,6 +480,51 @@ test('toWireError 对任意抛出物都给出 {code,message,details}，且 detai
 
 // ---------------------------------------------------------------- sessions/list
 
+test('0.3 会话清单读取在线和冷缓存投影，旧格式只取标题，不打开冷日志', async () => {
+  const live = makeFakeSession({ id: 'live', cwd: 'A' });
+  const records = [live.header, { id: 'cold', cwd: 'B' }, { id: 'old', cwd: 'C' }]
+    .map(header => ({ header }));
+  const ctx = makeCtx({ sessions: [live], records });
+  const calls = [];
+  ctx.sessionProjections = {
+    getProjections(session, keys) {
+      calls.push([session.id, keys]);
+      return { values: { title: 'Live', sessionListMetadata: { blank: false, lastPromptAt: 25 },
+        tokenUsage: { uncachedInputTokens: 4, cacheReadTokens: 6, outputTokens: 2 } } };
+    },
+    getProjectionsFromCache(header, keys, options) {
+      calls.push([header.id, keys, options]);
+      if (header.id === 'old' && !options) return undefined;
+      return { values: { title: header.id, contextPressure: { pressureTokens: 2, contextWindow: 4 } } };
+    },
+  };
+  ctx.get('sessionQuery').observeSession = () => { calls.push('unexpected read'); };
+  const { sessions } = await makeToolkit(ctx).listSessions();
+  const byId = Object.fromEntries(sessions.map(row => [row.id, row]));
+  assert.equal(byId.live.title, 'Live');
+  assert.equal(byId.live.tokens, 12);
+  assert.equal(byId.live.cacheHitRate, 0.6);
+  assert.equal(byId.cold.contextLoad, 0.5);
+  assert.equal(byId.old.title, 'old');
+  const keys = ['title', 'sessionListMetadata', 'tokenUsage', 'contextPressure'];
+  assert.deepEqual(calls, [['live', keys], ['cold', keys, undefined], ['old', keys, undefined],
+    ['old', ['title'], { acceptLowerFormatVersion: true }]]);
+});
+
+test('归档目标可只读查看，发送不会触发 prompt 或恢复代理', async () => {
+  const controller = makeFakeSessionController();
+  const target = makeFakeSession({ id: 'archived' });
+  const ctx = makeCtx({ sessions: [target], archived: ['archived'], sessionController: controller });
+  const toolkit = makeToolkit(ctx);
+  assert.equal((await toolkit.readSession({ sessionId: 'archived' })).sessionId, 'archived');
+  for (const delivery of ['auto', 'agents']) {
+    const result = await toolkit.dispatch(ENDPOINTS.send, { delivery, targetSessionId: 'archived', text: 'test' });
+    assert.equal(result.error.code, 'session/archived');
+  }
+  assert.equal(controller.calls.length, 0);
+  assert.equal(ctx.agents.get('archived'), undefined);
+});
+
 test('sessions/list：排除 blank、按 updatedAt 倒序、标 live/running/isSelf/archived/workspaceId', async () => {
   const blankSession = makeFakeSession({ id: 's-blank', createdAt: 5 });
   const older = makeFakeSession({ id: 's-older', createdAt: 100, cwd: 'D:\\BuyKey\\ws' });
@@ -1129,6 +1174,34 @@ test('deliverToSession 的薄 API 直接可用（Lead e2e 走这条路）', asyn
 
 // ---------------------------------------------------------------- R2：所有权策略 + 内核 RPC 路径
 
+test('0.3 已写入 inbox 的消息按 rpcId 取真实 ID，仅在宿主确认保存后标记持久化', async () => {
+  for (const autoFlush of [true, false]) {
+    const target = makeFakeSession({ id: 'inbox-target', createdAt: 1 });
+    const sessionController = makeFakeSessionController({
+      onPrompt({ requestId }) {
+        target.append('agent/inbox/spliced', { inserted: [
+          { id: 'other', source: { kind: 'user', rpcId: 'another' } },
+          { id: 'actual', source: { kind: 'user', rpcId: requestId } },
+        ] });
+        return { accepted: true };
+      },
+    });
+    const ctx = makeCtx({ sessions: [target], sessionController, autoFlush });
+    const result = await deliverToSession(ctx, { targetSessionId: target.id, text: 'hello' });
+    assert.equal(result.persisted, autoFlush);
+    assert.equal(result.messageId, autoFlush ? 'actual' : result.requestId);
+    assert.equal(result.delivered, true);
+  }
+});
+
+test('未确认接受的请求不重发，也不触发工具唤醒', async () => {
+  const sessionController = makeFakeSessionController({ onPrompt: () => ({}) });
+  await assert.rejects(deliverToSession(makeCtx({ sessionController }),
+    { targetSessionId: 'other', text: 'test', wake: 'tool' },
+    { wakeRegistry: { request: () => assert.fail('unexpected wake') } }), /did not confirm/);
+  assert.equal(sessionController.calls.length, 1);
+});
+
 test('R2：有 sessionController 时首选 sessionController.prompt（不碰 agents 的 inbox）', async () => {
   const target = makeFakeSession({ id: 's-live', createdAt: 30 });
   const agent = makeFakeAgent(target, { status: 'running' });
@@ -1611,7 +1684,30 @@ test('wire 层：endpoint 内部真实抛错（不是 handler 抛）也必须转
   assert.equal(body.result.error.code, 'gateway/internal');
 });
 
-test('认证 fail-closed：requestRejection 可用才放行；缺能力时一律 403（不做 Host/Origin 兜底）', async () => {
+test('0.3 WebServer requires a live owner Peer, including when the legacy checker still exists', async () => {
+  for (const connection of [{}, { requestRejection: () => undefined }]) {
+    let route;
+    let calls = 0;
+    const { mountSessionTelecomWebRoute } = await import('../lib/web-rpc.js');
+    mountSessionTelecomWebRoute({
+      webServer: { register(value) { route = value; } }, connection,
+    }, { handler: () => { calls++; return { ok: true, value: 'owner' }; } });
+    assert.equal(route.auth, 'required');
+    const signal = new AbortController().signal;
+    const body = { type: 'client-request', method: ENDPOINTS.self, rpcId: 'owner-test', payload: {} };
+    for (const peer of [{}, { principal: { kind: 'guest' }, signal },
+      { principal: { kind: 'owner' }, signal: AbortSignal.abort() }]) {
+      assert.equal((await bridgeRoundTrip(route, body, peer)).status, 403);
+    }
+    assert.equal(calls, 0);
+    const response = await bridgeRoundTrip(route, body, { principal: { kind: 'owner' }, signal });
+    assert.equal(response.status, 200);
+    assert.equal(JSON.parse(response.body).result.value, 'owner');
+    assert.equal(calls, 1);
+  }
+});
+
+test('0.2 认证：requestRejection 可用才放行，缺能力时一律 403', async () => {
   const toolkit = makeToolkit(makeCtx({}));
   const seen = [];
   const registered = (route) => {
@@ -1737,7 +1833,7 @@ test('apply：把通道挂到 webServer（prefix 路由）并在 ctx.effect 里�
   assert.equal(disposed, 1);
 });
 
-test('apply：无 webServer 时回退 connection.rpc.handle(channel, handler, {authority:loopback})', () => {
+test('apply：保留旧 rpc.handle 选项，新版回调只接受已认证的 owner', async () => {
   const calls = [];
   const ctx = makeCtx({
     connection: {
@@ -1754,6 +1850,11 @@ test('apply：无 webServer 时回退 connection.rpc.handle(channel, handler, {a
   assert.equal(calls[0].channel, CHANNEL);
   assert.equal(typeof calls[0].handler, 'function');
   assert.deepEqual(calls[0].options, { authority: 'loopback' });
+  const handler = calls[0].handler;
+  const signal = new AbortController().signal;
+  assert.equal((await handler(ENDPOINTS.self, {}, signal)).ok, false);
+  assert.equal((await handler(ENDPOINTS.self, {}, signal, { principal: { kind: 'guest' }, signal })).ok, false);
+  assert.equal((await handler(ENDPOINTS.self, {}, signal, { principal: { kind: 'owner' }, signal })).ok, true);
 });
 
 test('apply：webServer.register 返回 Promise<disposer> 时清理仍然幂等可用', async () => {
@@ -1798,7 +1899,7 @@ test('apply：register 抛错时不崩，effect 仍然注册（可清理）', ()
 });
 
 // 让 webServer 路由的 bridge 在没有真 socket 的情况下跑完一轮。
-async function bridgeRoundTrip(route, body) {
+async function bridgeRoundTrip(route, body, peer) {
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   const req = {
     method: 'POST',
@@ -1838,7 +1939,7 @@ async function bridgeRoundTrip(route, body) {
       return res;
     },
   };
-  await route.handler(req, res);
+  await route.handler(req, res, peer);
   return { status: res.status, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') };
 }
 

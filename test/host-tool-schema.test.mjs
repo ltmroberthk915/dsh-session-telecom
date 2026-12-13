@@ -23,6 +23,9 @@ const PROFILE_ANCHORS = [
 
 /** 解析真实 dsh-tools；都拿不到就返回 undefined（调用方 skip）。 */
 function resolveRealTools() {
+  if (process.env.DSH_KERNEL_ROOT) {
+    return join(process.env.DSH_KERNEL_ROOT, '@deepseek-ai', 'dsh-tools', 'lib', 'index.js');
+  }
   for (const anchor of PROFILE_ANCHORS) {
     if (!existsSync(anchor)) continue;
     try {

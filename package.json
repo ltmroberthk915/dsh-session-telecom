@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-telecom",
-  "version": "1.5.0",
-  "description": "跨目录 / 跨项目的 DSH 会话内置通话：任意两条会话直接收发消息、工具级唤醒、只读查看与用量 · Cross-directory session calling for DSH.",
+  "version": "1.8.1",
+  "description": "跨项目收发消息、只读查看会话和用量，支持工具级唤醒。Windows 桌面可在重启或崩溃后续接工作，与官方会话续跑协调去重。Cross-project messaging and Windows Desktop session recovery for DSH.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -34,9 +34,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2",
-    "react": "^18.2.0"
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2 || ^0.3.0-rc.1",
+    "react": "^18.2.0 || ^19.3.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -53,7 +53,8 @@
     }
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.2.0-rc.2 || ^0.3.0-rc.1"
   },
   "scripts": {
     "build:client": "node client/build.mjs",

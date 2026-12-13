@@ -18,9 +18,10 @@ test('real host backend reads every zstd frame from its configured root', async 
     return;
   }
   const load = pkg => import(pathToFileURL(join(kernelRoot, '@deepseek-ai', pkg, 'lib', 'index.js')).href);
-  const [{ Context }, { default: Persistence }, { sessionFormatCatalog }] = await Promise.all([
+  const [{ Context }, jsonl, { sessionFormatCatalog }] = await Promise.all([
     load('cordis'), load('dsh-session-persistence-jsonl'), load('dsh-session-format-catalog'),
   ]);
+  const Persistence = jsonl.JsonlSessionPersistence ?? jsonl.default;
   const root = await mkdtemp(join(tmpdir(), 'dsh-telecom-read-'));
   const ctx = new Context();
   try {

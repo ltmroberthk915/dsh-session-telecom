@@ -26,6 +26,23 @@ if ($Broker) {
     return
 }
 $stage = 'verify'
+function Write-InstallResult($record, [int]$exitCode) {
+    $file = [IO.Path]::Combine($JournalDirectory, "install-$RequestId.json")
+    $temp = "$file.$([guid]::NewGuid()).tmp"
+    $json = [ordered]@{
+        version = 1; requestId = $RequestId.ToString(); sessionId = $record.sessionId
+        installerPid = $record.installerPid; monitorPid = $PID; exitCode = $exitCode
+    } | ConvertTo-Json -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    try {
+        $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($temp, $file)
+    } finally { [IO.File]::Delete($temp) }
+}
 try {
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', "dsh-telecom-$RequestId", [IO.Pipes.PipeDirection]::InOut)
     $pipe.Connect(10000)
@@ -92,14 +109,31 @@ public static class TelecomRestartManager {
 }
 '@
     $rm = [TelecomRestartManager]::Register($DesktopProcessId, $shellProcess.StartTime.ToFileTimeUtc())
+    $recordFile = [IO.Path]::Combine($JournalDirectory, 'pending.json')
     try {
+        $writer.WriteLine("INSTALL-MONITOR $PID")
         $writer.WriteLine('READY')
         if ($reader.ReadLine() -ne 'ARM') { $writer.WriteLine('CANCELLED'); return }
+        $record = Get-Content -LiteralPath $recordFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($record.requestId -ne $RequestId.ToString()) { throw 'Restart request changed before ARM' }
+        $installer = $null
+        if ($null -ne $record.installerPid) {
+            if ($record.version -ne 2 -or $record.monitorPid -ne $PID) {
+                throw 'The running Host must load the installation receipt protocol before scheduling an offline restart'
+            }
+            $installer = [Diagnostics.Process]::GetProcessById($record.installerPid)
+            $null = $installer.Handle
+            if ($installer.HasExited -or $installer.SessionId -ne $shellProcess.SessionId -or
+                $installer.Id -in @($DesktopProcessId, $HostProcessId)) {
+                throw 'Cannot verify the installer responsible for reopening the Desktop'
+            }
+        }
         $writer.WriteLine('ARMED')
         try { $decision = $reader.ReadLine() } catch [IO.IOException] { $decision = $null }
         if ($decision -eq 'CANCEL') { $writer.WriteLine('CANCELLED'); return }
         $stage = 'shutdown'
         if ($decision -eq 'GO') {
+            if ($installer -and $installer.HasExited) { throw 'The installer exited before Desktop shutdown' }
             if (!$shellProcess.HasExited) {
                 $code = [TelecomRestartManager]::RmShutdown($rm, 0, [IntPtr]::Zero)
                 if ($code -ne 0 -and !$shellProcess.HasExited) { throw "Restart Manager returned $code" }
@@ -109,10 +143,24 @@ public static class TelecomRestartManager {
         if (!$shellProcess.WaitForExit(60000) -or !$hostProcess.WaitForExit(60000)) {
             throw 'Timed out waiting for the old Desktop and Host to exit'
         }
-        $record = Get-Content -LiteralPath ([IO.Path]::Combine($JournalDirectory, 'pending.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $record = Get-Content -LiteralPath $recordFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($record.requestId -ne $RequestId.ToString() -or $record.awaitingChoice) { return }
     } finally {
         $null = [TelecomRestartManager]::RmEndSession($rm)
+        $shellProcess.Dispose()
+        $hostProcess.Dispose()
+    }
+    if ($installer) {
+        $stage = 'install'
+        # Observe the handle opened before ARM; a recycled PID or a new
+        # Desktop cannot supply this installer's exit status.
+        try {
+            $installer.WaitForExit()
+            $exitCode = $installer.ExitCode
+            if ($null -eq $exitCode) { throw 'Windows did not report the installer exit code' }
+            Write-InstallResult $record $exitCode
+        } finally { $installer.Dispose() }
+        return
     }
     $stage = 'launch'
     $newProcess = [Diagnostics.Process]::Start($launch)

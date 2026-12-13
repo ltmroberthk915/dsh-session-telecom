@@ -203,6 +203,7 @@ test('factory 产出的模块面满足客户端插件契约，apply 只注册不
 
   const injected = [];
   const registered = [];
+  assert.ok(moduleExports.inject.includes('locale'), '语言服务必须在运行时注入');
   assert.doesNotThrow(() => moduleExports.apply(makeCtx(registered, injected)));
   assert.ok(injected.includes('sidebar.workspaces.session.menu.item'), '必须注入会话菜单槽位');
   const sendEntry = registered.find((row) => row.entry.id === 'session-toolkit-send-message');
@@ -227,15 +228,16 @@ test('通用设置从宿主读取确认框默认值，通过同一槽位写回�
   } };
   const client = registrations[0].factory(name => name === 'react' ? react : factoryRequire(name));
   const registered = [], calls = [];
-  let saved = false, fail = false;
+  let saved = false, fail = false, recoverCrashes = true, nativeRecovery = false;
   const ctx = makeCtx(registered, []);
   ctx.connection.rpc.call = async (channel, method, payload) => {
     calls.push([channel, method]);
     if (method === 'restart/set-preferences') {
       if (fail) throw Error('save failed');
-      saved = payload.preferRestart;
+      saved = payload.preferRestart ?? saved;
+      recoverCrashes = payload.recoverCrashes ?? recoverCrashes;
     }
-    return { ok: true, value: { available: true, preferRestart: saved } };
+    return { ok: true, value: { available: true, preferRestart: saved, recoverCrashes, nativeRecovery } };
   };
   client.apply(ctx);
   const row = registered.find(({ entry }) => entry.name === 'settings.general.item' && entry.id === 'session-telecom-restart');
@@ -248,11 +250,20 @@ test('通用设置从宿主读取确认框默认值，通过同一槽位写回�
   assert.equal(select().props.value, 'stay');
   await select().props.onChange({ target: { value: 'restart' } });
   assert.equal(select().props.value, 'restart');
+  const recoverySelect = () => render().props.children[3].props.children[0].props.children[1];
+  assert.equal(recoverySelect().props.value, 'on');
+  await recoverySelect().props.onChange({ target: { value: 'off' } });
+  assert.equal(recoverySelect().props.value, 'off');
+  assert.equal(select().props.value, 'restart');
+  nativeRecovery = true;
+  await select().props.onChange({ target: { value: 'restart' } });
+  assert.equal(recoverySelect(), false);
+  assert.match(render().props.children[3].props.children[1].props.children, /官方/);
   fail = true;
   await select().props.onChange({ target: { value: 'stay' } });
   assert.equal(select().props.value, 'restart');
   assert.equal(render().props.children[2].props.role, 'alert');
-  assert.deepEqual(calls.map(call => call[1]), ['restart/preferences', 'restart/set-preferences', 'restart/set-preferences']);
+  assert.deepEqual(calls.map(call => call[1]), ['restart/preferences', ...Array(4).fill('restart/set-preferences')]);
   assert.ok(calls.every(call => call[0] === '/dsh-session-telecom'));
 });
 

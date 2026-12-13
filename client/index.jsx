@@ -45,8 +45,8 @@ import * as React from 'react';
 
 export const name = 'dsh-session-telecom';
 
-/** 需要的客户端服务：slots（槽位）与 connection（Host RPC）。 */
-export const inject = ['slots', 'connection'];
+/** Cordis 校验服务访问权限，字典服务也要在运行时声明。 */
+export const inject = ['slots', 'connection', 'locale'];
 
 // ---------------------------------------------------------------- 常量
 
@@ -83,6 +83,11 @@ const ZH = {
   'restart.detail': '每次都会弹窗确认。选择弹窗默认聚焦的按钮。',
   'restart.stay': '本次不重启',
   'restart.go': '仍然重启',
+  'recovery.title': '崩溃后继续工作',
+  'recovery.detail': '桌面异常退出后，自动继续中断的会话。每次续跑都会调用模型。',
+  'recovery.native': '由官方「会话续跑」管理，本插件不会重复唤醒会话。',
+  'recovery.on': '自动继续',
+  'recovery.off': '关闭',
   'menu.sendMessage': '发送消息到会话…',
   'toast.openFailed': '打开发送消息窗口失败',
   'toast.sent': '已投递到 {title}',
@@ -125,6 +130,11 @@ const EN = {
   'restart.detail': 'Choose the initially focused button in the confirmation dialog.',
   'restart.stay': 'Skip this restart',
   'restart.go': 'Restart anyway',
+  'recovery.title': 'Resume work after a crash',
+  'recovery.detail': 'Continue interrupted chats after an unexpected exit. Each continuation makes a model call.',
+  'recovery.native': 'DSH Session Auto Resume manages interrupted chats. This plugin skips duplicate requests.',
+  'recovery.on': 'Resume automatically',
+  'recovery.off': 'Off',
   'menu.sendMessage': 'Send message to session…',
   'toast.openFailed': 'Could not open the send-message dialog',
   'toast.sent': 'Delivered to {title}',
@@ -770,24 +780,35 @@ function RestartSettings({ rpc, t }) {
   }, [rpc]);
   if (!preferences?.available && !error) return null;
   const label = key => pickLabel(t, key, ZH[key]);
-  async function save(event) {
-    const preferRestart = event.target.value === 'restart';
+  async function save(change) {
     setSaving(true);
     setError('');
-    try { setPreferences(await callRpc(rpc, 'restart/set-preferences', { preferRestart })); }
+    try { setPreferences(await callRpc(rpc, 'restart/set-preferences', change)); }
     catch (reason) { setError(describeError(reason)); }
     finally { setSaving(false); }
   }
   return <div style={{ paddingBlock: 12 }}>
     <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
       <span>{label('restart.title')}</span>
-      <select disabled={saving || !preferences?.available} value={preferences?.preferRestart ? 'restart' : 'stay'} onChange={save}>
+      <select disabled={saving || !preferences?.available} value={preferences?.preferRestart ? 'restart' : 'stay'}
+        onChange={event => save({ preferRestart: event.target.value === 'restart' })}>
         <option value="stay">{label('restart.stay')}</option>
         <option value="restart">{label('restart.go')}</option>
       </select>
     </label>
     <small>{label('restart.detail')}</small>
     {error && <div role="alert">{error}</div>}
+    {typeof preferences?.recoverCrashes === 'boolean' && <div style={{ marginTop: 16 }}>
+      <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+        <span>{label('recovery.title')}</span>
+        {!preferences.nativeRecovery && <select disabled={saving} value={preferences.recoverCrashes ? 'on' : 'off'}
+          onChange={event => save({ recoverCrashes: event.target.value === 'on' })}>
+          <option value="on">{label('recovery.on')}</option>
+          <option value="off">{label('recovery.off')}</option>
+        </select>}
+      </label>
+      <small>{label(preferences.nativeRecovery ? 'recovery.native' : 'recovery.detail')}</small>
+    </div>}
   </div>;
 }
 
