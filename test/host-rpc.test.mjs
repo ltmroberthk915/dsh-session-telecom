@@ -1054,6 +1054,30 @@ test('sessions/send：冷会话走 ctx.agents.resume 唤醒后投递（R3：带 
   assert.equal(cold.flushCount, 1);
 });
 
+test('agents 冷启动沿用投影的下一次模型选择，仅在未选择时使用默认推理等级', async () => {
+  const defaults = { provider: 'default', model: 'model-d', reasoningEffort: 'low' };
+  const lastUsed = { provider: 'prior', model: 'model-a' };
+  const pending = { provider: 'pending', model: 'model-b', reasoningEffort: 'max' };
+  for (const [selection, override, expected] of [
+    [{ lastUsed, next: pending }, undefined, pending],
+    [{ lastUsed, next: lastUsed }, undefined, lastUsed],
+    [{ lastUsed: null, next: null }, undefined, defaults],
+    [{ lastUsed, next: pending }, lastUsed, lastUsed],
+  ]) {
+    const cold = makeFakeSession({ id: 's-route', createdAt: 20 });
+    const ctx = makeCtx({ agentDefaultModel: { currentSelection: () => defaults } });
+    let observed = 0;
+    ctx.sessionQuery.observeSession = async () => {
+      observed++;
+      return { header: cold.header, projections: { values: { modelSelection: selection } } };
+    };
+    ctx.agents.nextResume = makeFakeAgent(cold, { driveOnEnqueue: true });
+    await deliverToSession(ctx, { targetSessionId: cold.id, text: 'hi' }, { agentOptions: override });
+    assert.equal(observed, 1);
+    assert.deepEqual(ctx.agents.resumeCalls[0].agentOptions, expected);
+  }
+});
+
 test('R3：preset 解析不出来时 setup 退到默认 preset，而不是不传 setup', async () => {
   const cold = makeFakeSession({ id: 's-cold-nopreset', createdAt: 20 });
   const mounted = [];

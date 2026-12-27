@@ -12,17 +12,12 @@
  *  原复制实现没有其它消费者，一并移除（需要时用官方那一行）。
  *
  * 依据的真实宿主契约（均已核对源码，不是猜的）：
- *   - 槽位：`sidebar.workspaces.session.menu.item`，由
- *     @deepseek-ai/dsh-client-ui-workspace 的 `sidebar.workspaces` Factory 声明
- *     （kind=list / scope=root），宿主自己注册 pin=100 / rename=200 / fork=300 /
- *     archive=400。
- *     见 …/dsh-client-ui-workspace/lib/client.js:4306（声明）、4331-4360（宿主注册）。
- *   - 该行收到的 owner props：`{ sessionId, displayTitle }`
- *     （renderSlot 调用点在同文件 1661-1664 行）。
+ *   - 槽位：`sidebar.workspaces.session.menu.item`（kind=list / scope=root）。
+ *     0.4 的 dsh-client-ui-workspace 通过 contextMenu.content 注册 SessionMenu，
+ *     把 target.value 中的 `{ sessionId, displayTitle }` 传入这个槽位。
  *   - 槽位自带注入 `{ hooks: { menuOpenState: menuOpenStateFactory } }`，
  *     渲染器把 hooks 转成 `useXxx` 形式的 prop，故组件拿到 `useMenuOpenState`：
- *     调用它返回 `[menuOpen, setMenuOpen]`（宿主 1580 行的 useMemo 对）。
- *     hookContext 由行组件在 renderSlot 第三参传入（同文件 1664 行）。
+ *     调用它返回 `[menuOpen, setMenuOpen]`，0.4 调用 setMenuOpen(false) 会触发 dismiss。
  *     —— 见 dsh-client-ui-renderer/lib/client.js 的 renderEntry/ContextualEntry。
  *   - 注册 API：`ctx.slots.inject(key, cb)` + `ctx.slots.register({name, id, order,
  *     locale, registrant}, Component)`；回调只在槽位被声明后执行，卸载时自动回收。
@@ -117,8 +112,8 @@ const ZH = {
   'dialog.semantics': '默认「直接投递」：与内核 agent↔subagent 的 send_message 同一条规则——目标正在运行就在它的下一个 step 领取，空闲就直接为它开启新的一轮；只有选「排队到下一轮」才会等目标整轮结束。冷会话由宿主自动唤醒。',
   'dialog.channel': '投递通道',
   'dialog.channel.direct': '（非 prompt 路径）',
-  'dialog.costTip': '「计费」= 非缓存输入 + 输出（真正按全价计费的 token）；「缓存」= 输入里走缓存的比例，越高越省',
-  'dialog.costTotal': '这些会话累计计费',
+  'dialog.costTip': '计费估算只统计非缓存输入和输出，实际费用以账单为准。缓存命中率 = 缓存读取 ÷（非缓存输入 + 缓存读取），不含缓存写入。',
+  'dialog.costTotal': '预计计费总量',
   'dialog.costCache': '缓存命中',
   'error.emptyText': '请先输入消息内容',
   'error.noTarget': '请先选择目标会话',
@@ -164,8 +159,8 @@ const EN = {
   'dialog.semantics': 'By default the message is delivered directly, following the same rule as the kernel send_message between an agent and a subagent: a working target receives it at its next step, an idle target starts a new turn with it. "Queue for next turn" waits for the target to finish its whole turn. A cold target is woken up by the host.',
   'dialog.channel': 'Delivery channel',
   'dialog.channel.direct': ' (not the prompt path)',
-  'dialog.costTip': '"billed" = uncached input + output (the tokens actually charged at full price); "cache" = share of input served from cache, higher is cheaper',
-  'dialog.costTotal': 'Billed across these sessions',
+  'dialog.costTip': 'This estimate counts uncached input and output tokens. Check your bill for actual charges. Cache hit rate = cache reads ÷ (uncached input + cache reads), excluding cache writes.',
+  'dialog.costTotal': 'Estimated billable total',
   'dialog.costCache': 'cache hit',
   'error.emptyText': 'Type a message first',
   'error.noTarget': 'Pick a target session first',
@@ -557,16 +552,7 @@ function formatTokens(value) {
   return String(Math.round(value));
 }
 
-/**
- * 一行的花费标签。
- *
- * 为什么显示 `billable` 而不是总量：真实数据里缓存读能占到输入 token 的 99%（实测六条会话
- * cacheHitRate 83%–99.7%），而缓存读**不按全价计费**。把 1.2 亿的缓存读显示成"1.2 亿 tok"
- * 只会吓人，看不出真正花钱的地方。所以主数字用 `billableTokens = 非缓存输入 + 输出`，
- * 再补一个缓存命中率说明"剩下的都走了缓存"。
- *
- * token-meter 没数据（全 null）时返回空串 —— 不显示"0 tok"这种会误导人的东西。
- */
+/** 用非缓存输入加输出估算计费量。未记录用量时隐藏徽标。 */
 function costLabel(row) {
   const billable = formatTokens(row?.billableTokens);
   if (billable === '') return '';
@@ -942,7 +928,8 @@ function SendMessageDialog(props) {
     ? ''
     : `${pickLabel(t, 'dialog.channel', '投递通道')}：${delivery}${channel.promptPath === false ? pickLabel(t, 'dialog.channel.direct', '（非 prompt 路径）') : ''}`;
 
-  // 成本控制用的一眼汇总：这批会话真正计费了多少、缓存省掉了多少。
+  // 行和合计沿用同一统计口径，缓存写入不参与命中率计算。
+  const costTip = pickLabel(t, 'dialog.costTip', ZH['dialog.costTip']);
   const costText = (() => {
     try {
       const billable = formatTokens(costTotals?.billableTokens);
@@ -950,7 +937,7 @@ function SendMessageDialog(props) {
       const rate = typeof costTotals?.cacheHitRate === 'number' && Number.isFinite(costTotals.cacheHitRate)
         ? Math.round(costTotals.cacheHitRate * 100)
         : null;
-      const base = `${pickLabel(t, 'dialog.costTotal', '这些会话累计计费')} ${billable} tok`;
+      const base = `${pickLabel(t, 'dialog.costTotal', ZH['dialog.costTotal'])} ${billable} tok`;
       return rate === null || rate <= 0 ? base : `${base} · ${pickLabel(t, 'dialog.costCache', '缓存命中')}${rate}%`;
     } catch {
       return '';
@@ -1128,7 +1115,7 @@ function SendMessageDialog(props) {
                   {costText !== '' && (
                     <span
                       className={`dstk-badge dstk-badge-cost${hot ? ' dstk-badge-hot' : ''}`}
-                      title={pickLabel(t, 'dialog.costTip', '「计费」= 非缓存输入 + 输出（真正按全价计费的 token）；「缓存」= 输入里走缓存的比例，越高越省')}
+                      title={costTip}
                     >
                       {costText}
                       {hot ? ' ⚠' : ''}
@@ -1196,7 +1183,7 @@ function SendMessageDialog(props) {
 
         <div className="dstk-dialog-foot">
           {channelText !== '' && <span className="dstk-channel">{channelText}</span>}
-          {costText !== '' && <span className="dstk-channel">{costText}</span>}
+          {costText !== '' && <span className="dstk-channel" title={costTip}>{costText}</span>}
           <button type="button" className="dstk-btn dstk-btn-ghost" onClick={close}>
             {pickLabel(t, 'dialog.cancel', '取消')}
           </button>
@@ -1212,8 +1199,7 @@ function SendMessageDialog(props) {
 // ---------------------------------------------------------------- 插件入口
 
 /**
- * 挂载 Client 半：注册语言字典，往会话菜单槽位加两行（复制 ID / 发送消息），
- * 并把发送模态挂到常驻的 shell.overlay 上。
+ * 挂载客户端字典、会话发信菜单、常驻对话框与通用设置。
  * 全流程 best-effort：任何注册失败只记日志，绝不把异常抛回宿主启动链。
  * @param ctx - 客户端插件上下文（已注入 slots / connection）。
  */

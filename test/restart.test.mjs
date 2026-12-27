@@ -589,6 +589,11 @@ test('shell and structured restart signals return the task to the model to write
   assert.deepEqual(change.restartRequest, { armed: false, needsResumeText: true });
   assert.equal(change.restartReason, 'host-module');
   assert.match(change.nextStep, /session_telecom_restart.*text/);
+  const nextStep = 'Tell the user to restart DSH to apply this change: the Host module has changed.';
+  const managed = await hooks.postExecute(exec, { ...result, value: JSON.stringify({ ...JSON.parse(value), nextStep }) }, allow);
+  const advice = JSON.parse(managed.value).nextStep;
+  assert.ok(advice.startsWith(nextStep + '\n'));
+  assert.match(advice.slice(nextStep.length), /session_telecom_restart.*text/);
   assert.deepEqual(await hooks.postExecute({ ...exec, arguments: { action: 'list_bundles' } }, result, allow), await allow());
   assert.deepEqual(await hooks.postExecute(exec, { ...result, isError: true }, allow), await allow());
   assert.deepEqual(await hooks.postExecute(exec, result, async () => ({ kind: 'block', feedback: [] })), { kind: 'block', feedback: [] });

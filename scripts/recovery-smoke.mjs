@@ -35,7 +35,7 @@ function setup(dir, scenario) {
   }));
   writeFileSync(join(test, 'cordis.patch.yml'), '- insert:\n    - id: ' + probe + '\n      name: ' + probe + '\n');
   copyFileSync(join(import.meta.dirname, 'recovery-probe.mjs'), join(test, 'index.js'));
-  const policy = scenario === 'ask' ? 'ask' : 'resume';
+  const policy = ['ask', 'off'].includes(scenario) ? scenario : 'resume';
   writeFileSync(join(dir, 'cordis.patch.yml'), [
     '- id: web-runtime', '  config:', '    printUrl: false', '    openBrowser: false',
     '- id: session-title-llm', '  disabled: true', '- id: desktop-product-telemetry', '  disabled: true',
@@ -49,7 +49,7 @@ function run(home, dir, scenario, phase) {
   return new Promise((accept, reject) => {
     const child = spawn(exe, ['--expose-internals', entry, runtime, dir, process.env.DSH_PRIMARY_RUNTIME ?? ''], {
       cwd: dir, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-      env: { ...process.env, DSH_HOME: home, ELECTRON_RUN_AS_NODE: '1', DSH_TELEMETRY_DISABLED: '1',
+      env: { ...process.env, DSH_HOME: home, TMP: home, TEMP: home, ELECTRON_RUN_AS_NODE: '1', DSH_TELEMETRY_DISABLED: '1',
         TELECOM_CASE: scenario, TELECOM_PHASE: phase },
     });
     let result;
@@ -71,7 +71,7 @@ function run(home, dir, scenario, phase) {
   });
 }
 
-for (const scenario of process.argv.slice(3).length ? process.argv.slice(3) : ['standalone', 'native', 'ask', 'planned']) {
+for (const scenario of process.argv.slice(3).length ? process.argv.slice(3) : ['standalone', 'native', 'ask', 'off', 'planned']) {
   const home = mkdtempSync(join(tmpdir(), 'telecom-recovery-'));
   const dir = join(home, 'profiles', 'desktop');
   try {

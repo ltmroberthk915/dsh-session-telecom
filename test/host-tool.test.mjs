@@ -221,7 +221,8 @@ test('list：返回会话清单 + 花费汇总，isSelf 按 exec.agent 标出', 
   const rendered = renderText(tool, { action: 'list' }, value);
   assert.match(rendered, /s-other/);
   assert.match(rendered, /缓存75%/);
-  assert.match(rendered, /合计计费 1\.5k tok/, '汇总只留"计费"这一个真正花钱的数字');
+  assert.match(rendered, /合计计费估算 1\.5k tok/);
+  assert.match(rendered, /缓存命中率不含缓存写入/);
 });
 
 test('list：query 过滤（标题或 id）与 limit 生效', async () => {

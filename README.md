@@ -1,6 +1,6 @@
 <p align="center">
   <img src="https://img.shields.io/npm/v/dsh-session-telecom?style=for-the-badge&color=4f46e5" alt="npm version">
-  <img src="https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x-0ea5e9?style=for-the-badge" alt="DSH 0.2.x / 0.3.x">
+  <img src="https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x%20%7C%200.4.x-0ea5e9?style=for-the-badge" alt="DSH 0.2.x / 0.3.x / 0.4.x">
   <img src="https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge" alt="MIT">
 </p>
 
@@ -15,15 +15,15 @@
 
 ## 📂 为什么需要它
 
-DSH 0.3 已提供可选的跨项目发信工具 `session_send_message`。如果你已经知道目标会话 ID，只需发一条普通消息，启用官方工具即可。
+DSH 0.4 可以全文搜索历史会话，也可以用 `@` 引用其他会话。已知目标 ID、只需发送普通文本时，可以启用官方工具 `session_send_message`。
 
-如果要先按目录和标题找到目标、查看进度和用量，再决定是否发消息，可以直接从会话右键菜单打开本插件。模型也能通过 `session_telecom` 完成同样的操作。查看历史不会启动目标会话。
+要先对比多个项目的活动状态和用量，再决定发给谁，可以从会话右键菜单打开本插件。模型还可以通过 `session_telecom` 按目录或标题查找会话，读取最新回答和最近用户指令。查看历史不会启动目标会话。
 
 ## ✨ 它能做什么
 
 - **📂 跨目录 / 跨项目通话** —— 项目 A 的会话 ↔ 项目 B 的会话，A→B→A→B 来回多轮；不用把上下文搬来搬去，也不用人工复制消息。
 - **🗣 与内置 `send_message` 同一条规则** —— 目标正在运行 → 消息在它的**下一个 step** 领取；目标空闲 → 直接为它**开一轮新 turn**；平等会话，没有谁是谁的爸爸。
-- **⚡ 卡在长工具里也能立刻送达** —— 目标正跑着 sleep / 构建 / 脚本？一条 `wake:"tool"` 就结束它**当前那一次**工具调用（工具收到诚实的 abort），消息下一秒进入对方上下文。默认不打断，什么时候下手由发送方决定。
+- **⚡ 工具级唤醒** —— 目标在执行长任务时，可用 `wake:"tool"` 请求取消当前工具调用，让目标在下一个步骤读取消息。默认不打断。响应速度取决于工具如何处理取消信号。
 - **👀 只读查看，不吵醒对方** —— 会话清单（标题 / cwd / 最近活动 / 在线回答摘要 / token 与缓存命中）+ 只读 transcript（`summary` / `tail` / `raw`）。不唤醒目标、不占它的上下文。
 - **💬 回信不迷路** —— `expectReply` 自动附上可直接复制的回信通道，多轮对话也知道该回给谁。
 - **🧹 不给菜单添乱** —— 右键菜单里只留一行「发送消息到会话…」；「复制会话 ID」交给宿主官方菜单。
@@ -74,40 +74,44 @@ dsh plugin --profile desktop add dsh-session-telecom
 
 - 插件只跟踪启用后开始的普通会话回合。记录位于当前 profile 的 `state/dsh-session-telecom/interrupted/`，只保存会话和回合标识、模型选择及去重信息。正常结束、用户取消、正常退出时会清理相应标记。
 - 恢复前核对会话、回合、分组、模型和推理等级。已归档、有新回合或有排队消息的会话会跳过。恢复回合本身再次崩溃时暂停自动续跑，避免反复调用模型。
-- 启用[官方「会话续跑」](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/packages/experimental/session-auto-resume/README.zh.md)后，意外中断由官方策略处理。插件不会更改官方开关、代替用户确认或再发送一次继续请求。
+- 启用[官方「会话续跑」](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/experimental/session-auto-resume/README.zh.md)后，意外中断由官方策略处理。插件不会更改官方开关、代替用户确认或再发送一次继续请求。
 - 主动重启仍使用预写原文。若同一会话已有重启交接，崩溃恢复不会绕过安装回执。若退出发生在交接回合结束之前且官方已接管，插件会跳过额外投递并在 `last-failure.json` 保留原文。
 
-## 🧠 如何选择官方工具和本插件
+## DSH 0.4.0-rc.1 的官方功能与插件分工
 
-| 需求 | 推荐方式 |
-| --- | --- |
-| 父子代理、同队成员通信 | 官方 `send_message` |
-| 已知目标 ID，跨项目发送普通消息 | 优先用[官方 `session_send_message`](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/session-control.md)。它默认关闭，未启用时可以用 `session_telecom` 的 `send` |
-| 搜索同一工作目录下的历史事件 | 官方实验性 `@deepseek-ai/dsh-tool-session-query` |
-| 跨目录查找会话、只读查看摘要与用量、显式要求回信或打断当前工具 | `session_telecom` 或右键「发送消息到会话…」 |
-| 桌面异常退出后恢复工作 | 默认由本插件处理。开启官方「会话续跑」时按官方策略执行 |
-| 主动重启桌面、核对安装回执，按预写原文继续指定会话 | Windows 桌面版的 `session_telecom_restart` |
+| 需求 | 官方可以做什么 | 插件保留的能力 |
+| --- | --- | --- |
+| 找会话、查历史 | [侧栏全文搜索](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)可搜正文和工具活动。[模型查询工具](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/experimental/tool-session-query/README.zh.md)还可追踪事件关系，跨会话访问要求工作目录完全相同 | `list` 按目录、标题或 ID 跨项目定位，`read` 按需读取摘要、事件尾部或原始记录 |
+| 引用另一会话 | [会话引用](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/context/session-reference/README.zh.md)将当时的只读快照附到上下文 | 再次读取可看到后续进展，摘要将引用快照和运行时提示排除在用户指令之外 |
+| 对比用量 | [统计页](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/experimental/client-ui-stats/README.zh.md)提供单会话各轮次和步骤的耗时、速度和缓存数据 | 发信窗口在同一份清单中展示多个会话的用量、缓存命中率和总量 |
+| 发消息 | 父子代理和同队成员用 `send_message`。已知目标 ID 的普通消息优先用[官方 `session_send_message`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/docs/user/session-control.md)，默认关闭 | 右键选择目标、指定下一轮投递。模型工具另支持 `expectReply` 回信指引和 `wake:"tool"` |
+| 异常退出后续跑 | [官方会话续跑](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/experimental/session-auto-resume/README.zh.md)提供恢复卡片、并发上限和重复崩溃后的询问策略 | 官方服务未启用时，Windows 插件可核对原会话、回合、模型和推理等级后续跑。服务启用后尊重官方自动、询问或关闭策略 |
+| 主动重启 | [桌面更新](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)会提示受影响的会话和后台任务 | Windows 的 `session_telecom_restart` 可配合外部安装进程，检查成功回执并把预写原文投给原会话 |
+
+用量清单以非缓存输入加输出估算计费量。缓存命中率按缓存读取量除以非缓存输入与缓存读取之和计算，分母不含缓存写入，可能与官方统计页不同。实际费用以账单为准。
 
 插件沿用宿主的 `sessionController.prompt` 投递消息，保留官方工具的启用状态。两者可共存，同一条消息只选一个工具发送。插件不会再调用官方发信工具补发。
 
 ## 🛡 边界与安全
 
 - 仅限**同一宿主**可见的会话（不支持跨主机远程通话）；子代理 / teammate 会话由内核统一拒收（`session/agent-busy`），不越界；
-- `wake:"tool"` **只结束工具调用**：不中止整轮、不丢 inbox、不伪造结果；目标模型看到真实的 `tool call aborted`，是否重试由它决定；
+- `wake:"tool"` 只向工具调用发送取消信号，不中止整轮。工具执行结果由宿主记录，已经发生的副作用不会自动撤销。
 - 拿不到目标 inbox 投影时**绝不**打断（宁可晚到也不误杀）；目标空闲 / 冷会话 / 自己发给自己时不登记；
 - 投递失败返回结构化错误，不自动重试、不重复投递；
 - 会话之间是**平等的**，插件不会替任何一方做决定。
 
 ## 🧪 兼容与开发
 
-- 兼容范围为 `^0.2.0-rc.2 || ^0.3.0-rc.1`。使用 0.2.0-rc.2 和 Windows 桌面版 0.3.0-rc.1 的内核运行回归测试。
+- 兼容范围为 `^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-rc.1`。升级旧插件时请替换安装包，再完整重启桌面。无需开启版本豁免。
 - 桌面重启与原会话续接在 Windows 打包版 DSH Desktop 0.2.2-rc.5 上验收。
 - 运行 `npm ci` 和 `npm test` 可执行回归测试及内核契约对照。
-- 在 Windows 上将 `DSH_NODE_EXECUTABLE` 和 `DSH_TEST_RUNTIME` 分别指向桌面可执行文件和 `resources/app.asar/dsh`，运行 `node scripts/recovery-smoke.mjs`。测试使用临时 profile 和本地模拟模型，每种场景启动三个独立 Host 验证中断、恢复和再次启动。
+- 在 Windows 上将 `DSH_NODE_EXECUTABLE` 和 `DSH_TEST_RUNTIME` 分别指向桌面可执行文件和 `resources/app.asar/dsh`，运行 `node scripts/recovery-smoke.mjs`。测试使用临时 profile 和本地模拟模型，覆盖插件独立恢复、官方自动续跑、询问、关闭和主动交接。每种场景启动三个独立 Host 验证中断、恢复和再次启动。
+- `scripts/host-smoke.cjs` 使用单独的测试目录 `DSH_TEST_HOME` 和其中的 `profiles/probe`（设为 `DSH_TEST_PROFILE`）。测试 profile 需加载 `dsh-base`、`dsh-web-app` 与本插件，在 `agent-default-model` 中指定提供商 `telecom-regression` 和模型 `fixture`，禁用 `session-title-llm`。脚本在两个不同工作目录中验证列表、冷会话只读查询和一次带回信指引的发信。
 - 构建客户端：`npm run build:client`
 
 ## 📝 更新日志
 
+- **1.8.2** 适配 DSH 0.4.0-rc.1，修复重启工具因宿主移除提示词排序项而注册失败的问题，保留官方重启原因。摘要不再把会话引用和运行时提示列为用户指令。补充用量估算说明，完善冷会话恢复时的模型选择。
 - **1.8.1** 发布适配 DSH 0.3 的版本，更新插件简介和认证说明。Windows 默认启用崩溃恢复，可在「通用设置」关闭。启用官方会话续跑时，插件会将意外中断的会话交给官方处理。
 - **1.8.0** 新增 Windows 桌面崩溃恢复和通用设置开关。识别官方会话续跑、已入队的恢复消息及新回合，避免同一会话重复唤醒。
 - **1.7.0** 适配 DSH 0.3.0-rc.1 的插件版本检查、请求认证、会话投影和工具注册，修复菜单语言服务缺失。支持读取新版收件箱中的消息 ID，等待宿主确认保存后再报告已落盘。保留 0.2 兼容路径。

@@ -44,6 +44,30 @@ test('read gets the source answer without messaging or awakening it; tail/raw pr
   assert.deepEqual(raw.text.split('\n').map(JSON.parse), events.slice(-2));
 });
 
+test('DSH 0.4 user-role context does not displace prompts in summaries or lastUserAt', async () => {
+  const kinds = ['user', 'session-reference', 'runtime-context', 'agent-message', 'retry'];
+  const messages = kinds.map((kind, i) => ({
+    seq: i, time: 10 + i, type: 'user/message',
+    data: {
+      source: kind === 'user' ? { kind, rpcId: 'toolkit-prompt' } : { kind },
+      content: [{ type: 'text', text: kind === 'user' ? '请核对结果' : `context-${kind}` }],
+    },
+  }));
+  const ctx = liveContext(messages);
+  const reader = createSessionReader(ctx);
+  const summary = await reader.read({ sessionId: header.id, last: 1 });
+  assert.match(summary.text, /请核对结果/);
+  assert.doesNotMatch(summary.text, /context-/);
+  assert.equal(summary.lastUserAt, 10);
+  const [row] = (await createSessionRegistry(ctx).list()).sessions;
+  assert.equal(row.lastUserAt, 10);
+  assert.equal(row.lastEventAt, 14);
+  const tail = await reader.read({ sessionId: header.id, mode: 'tail' });
+  assert.match(tail.text, /context-session-reference/);
+  const raw = await reader.read({ sessionId: header.id, mode: 'raw' });
+  assert.deepEqual(raw.text.split('\n').map(JSON.parse), messages);
+});
+
 test('cold observations request no projections and release the lease, including cancellation', async () => {
   let closed = 0;
   const controller = new AbortController();

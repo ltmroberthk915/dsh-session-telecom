@@ -8,6 +8,10 @@
 //   - 只处理工具调用：不中止整轮、不伪造结果、拿不到 inbox 投影时绝不 abort。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { createWakeRegistry, normalizeWakeMode, DEFAULT_WAKE_TTL_MS } from '../lib/wake.js';
 import { SESSION_TELECOM_WAKE_MODES } from '../lib/api.js';
@@ -261,4 +265,56 @@ test('enabled:false 时完全不动（profile 级禁用开关）', () => {
   assert.deepEqual(registry.request({ targetSessionId: 's-target', requestId: 'rpc-off' }), { armed: false, fired: false, reason: 'disabled' });
   assert.equal(registry.pendingCount(), 0);
   assert.equal(DEFAULT_WAKE_TTL_MS, 5 * 60 * 1000);
+});
+
+test('real Cordis tools/execute cancels the tool body without cancelling its caller', async t => {
+  const kernel = process.env.DSH_KERNEL_ROOT ?? join(homedir(), '.dsh', 'profiles', 'node_modules');
+  const entry = (pkg, file = 'index.js') => join(kernel, '@deepseek-ai', pkg, 'lib', file);
+  if (!['cordis', 'dsh-tools', 'dsh-agent'].every(pkg => existsSync(entry(pkg)))) {
+    return t.skip('Optional host Cordis, tools and agent runtime unavailable');
+  }
+  const { Context } = await import(pathToFileURL(entry('cordis')).href);
+  const { ToolRuntime, defineTool } = await import(pathToFileURL(entry('dsh-tools')).href);
+  const { agentEvents } = await import(pathToFileURL(entry('dsh-agent')).href);
+  const ctx = new Context();
+  const agent = makeAgent('target', { nextStep: [makeMessage({ rpcId: 'prompt' })] });
+  const caller = new AbortController();
+  const wake = createWakeRegistry(ctx);
+  try {
+    ctx.provide('agents', { get: id => id === agent.id ? agent : undefined });
+    ctx.provide('systemPrompt', { tools() {} });
+    const tools = new ToolRuntime(ctx);
+    let batch = false;
+    if (typeof tools.setRoot === 'function') {
+      const pipeline = await import(pathToFileURL(entry('dsh-tools', 'pipeline.js')).href);
+      tools.setRoot(new pipeline.NativeToolRegistry());
+      batch = typeof pipeline.executeToolBatch === 'function';
+    }
+    wake.install();
+    let outcome;
+    tools.register(defineTool({
+      name: 'wake_probe', host: 'independent', description: 'Wake regression fixture', parameters: {},
+      output: { schema: { type: 'object', additionalProperties: false, properties: {} }, render: () => [] },
+      async execute(_args, exec) {
+        outcome = wake.request({ targetSessionId: agent.id, requestId: 'prompt' });
+        exec.signal.throwIfAborted();
+        return {};
+      },
+    }));
+    const call = { type: 'tool-call', id: 'probe', name: 'wake_probe', arguments: '{}' };
+    const input = { agent, signal: caller.signal };
+    const result = batch
+      ? (await tools.execute({ ...input, calls: [call] })).results[0].result
+      : await tools.execute({ ...input, name: call.name, callId: call.id, arguments: {} });
+    assert.deepEqual(outcome, { armed: true, fired: true });
+    assert.equal(result.isError, true);
+    assert.match(result.error.message, /needs this step to end|tool call aborted/i);
+    assert.equal(caller.signal.aborted, false);
+    assert.equal(wake.pendingCount(), 1);
+    agentEvents(ctx, agent).emit('agent/inbox/claimed', { message: agent.inbox.nextStep.shift(), turn: 1 });
+    assert.equal(wake.pendingCount(), 0);
+  } finally {
+    wake.dispose();
+    await ctx.scope?.dispose?.();
+  }
 });

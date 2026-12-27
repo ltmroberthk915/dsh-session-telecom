@@ -34,7 +34,7 @@ class Fixture extends LlmAdapter {
 }
 
 export const name = 'telecom-recovery-probe';
-export const inject = ['llm', 'agents', 'sessions', 'tools', 'sessionController', 'agentDefaultModel'];
+export const inject = ['llm', 'agents', 'sessions', 'tools', 'systemPrompt', 'sessionController', 'agentDefaultModel'];
 export function apply(ctx) {
   ctx.llm.registerAdapter([provider], new Fixture());
   setTimeout(() => check(ctx).then(detail => {
@@ -46,7 +46,13 @@ export function apply(ctx) {
 }
 
 async function check(ctx) {
-  assert.ok(ctx.tools.get('session_telecom_restart'));
+  assert.ok(ctx.tools.get('session_telecom'));
+  assert.ok(ctx.tools.get('session_telecom_restart'), 'restart tool must register even when prompt ordering changes');
+  const prompt = await ctx.systemPrompt.assemble();
+  const guidance = prompt.sections.filter(s => s.name === 'tool:session-telecom-restart');
+  assert.equal(guidance.length, 1, 'one restart section in the host prompt');
+  assert.ok(Number.isFinite(guidance[0].order));
+  assert.match(guidance[0].text, /session_telecom_restart/);
   const official = ctx.get('sessionAutoResume');
   assert.equal(!!official, scenario !== 'standalone');
   if (phase === 'interrupt') {
@@ -73,10 +79,15 @@ async function check(ctx) {
     return { calls, markedByTelecom: markers().length };
   }
   const { sessionId } = JSON.parse(readFileSync(expected, 'utf8'));
-  if (phase === 'reopen') {
+  if (phase === 'reopen' || scenario === 'off') {
     assert.equal(calls, 0);
     assert.equal(markers().length, 0);
     assert.ok(!existsSync(pending));
+    if (scenario === 'off') {
+      const failure = JSON.parse(readFileSync(join(state, 'last-failure.json'), 'utf8'));
+      assert.equal(failure.sessionId, sessionId);
+      assert.equal(failure.text, handoff, 'preserve the handoff without overriding official off');
+    }
     return { calls };
   }
   if (scenario === 'ask') {

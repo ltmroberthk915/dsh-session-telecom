@@ -13,6 +13,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
+import { sessionTelecomFetchHandler } from '../lib/web-rpc.js';
+import { SESSION_TELECOM_RPC_CHANNEL } from '../lib/api.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const bundlePath = join(root, 'client/client.js');
@@ -52,6 +54,9 @@ const ReactStub = {
   useCallback(fn) {
     hookIndex += 1;
     return fn;
+  },
+  useSyncExternalStore(_subscribe, getSnapshot) {
+    return getSnapshot();
   },
 };
 
@@ -204,7 +209,12 @@ test('factory 产出的模块面满足客户端插件契约，apply 只注册不
   const injected = [];
   const registered = [];
   assert.ok(moduleExports.inject.includes('locale'), '语言服务必须在运行时注入');
-  assert.doesNotThrow(() => moduleExports.apply(makeCtx(registered, injected)));
+  const ctx = makeCtx(registered, injected);
+  let labels;
+  ctx.locale.register = (_namespace, dictionaries) => { labels = dictionaries; return () => {}; };
+  assert.doesNotThrow(() => moduleExports.apply(ctx));
+  assert.match(labels.zh['dialog.costTip'], /非缓存输入和输出.*缓存读取 ÷（非缓存输入 \+ 缓存读取）.*不含缓存写入/);
+  assert.match(labels.en['dialog.costTip'], /excluding cache writes/);
   assert.ok(injected.includes('sidebar.workspaces.session.menu.item'), '必须注入会话菜单槽位');
   const sendEntry = registered.find((row) => row.entry.id === 'session-toolkit-send-message');
   assert.ok(sendEntry !== undefined, '必须注册「发送消息到会话」菜单行');
@@ -309,4 +319,71 @@ test('菜单行：sessionId 缺失时置灰', async () => {
   const button = tree.props.children;
   assert.equal(button.props.disabled, true, '拿不到 sessionId 必须置灰');
   assert.doesNotThrow(() => button.props.onClick({ preventDefault() {}, stopPropagation() {} }));
+});
+
+// Run against the desktop ASAR with ELECTRON_RUN_AS_NODE=1. The real browser
+// transport serializes requests and parses replies, but never leaves this VM.
+test('DSH 0.4 browser modules accept the menu, overlay, settings and RPC responses', async t => {
+  const modules = process.env.DSH_KERNEL_ROOT ??
+    (process.env.DSH_TEST_RUNTIME && join(process.env.DSH_TEST_RUNTIME, 'node_modules'));
+  if (!modules) return t.skip('Set DSH_KERNEL_ROOT or DSH_TEST_RUNTIME for the desktop client check');
+  const host = (name, path) => readFile(join(modules, '@deepseek-ai', 'dsh-client-' + name, path), 'utf8');
+  const { version } = JSON.parse(await host('connection', 'package.json'));
+  if (/^0\.[23]\./.test(version)) return t.skip('Requires the DSH 0.4 browser modules');
+  async function browserModule(name, file) {
+    let registration;
+    vm.runInNewContext(await host(name, 'lib/' + file), {
+      window: { __ModuleLoader__: { load: entry => { registration = entry; } } },
+      crypto: globalThis.crypto, queueMicrotask, console,
+    }, { filename: file });
+    return registration.factory(factoryRequire);
+  }
+  const { SlotCore, standardHookPropName } = await browserModule('ui-slots', 'client.js');
+  const { installConnection } = await browserModule('connection', 'client.browser.js');
+  const slots = new SlotCore();
+  const menu = 'sidebar.workspaces.session.menu.item';
+  const overlay = 'shell.overlay';
+  const general = 'settings.general.item';
+  const children = {};
+  for (const [slot, owner] of [[menu, 'ui-workspace'], [overlay, 'ui-layout'], [general, 'ui-settings-general']]) {
+    assert.ok((await host(owner, 'lib/client.js')).includes(slot), owner + ' must still expose ' + slot);
+    children[slot] = { kind: 'list', scope: 'root' };
+  }
+  slots.register({ name: 'root', children }, () => null);
+  const ctx = makeCtx([], []);
+  ctx.slots.register = slots.register.bind(slots);
+  ctx.provide = (key, service) => { ctx[key] = service; };
+  const route = sessionTelecomFetchHandler(SESSION_TELECOM_RPC_CHANNEL, async endpoint => {
+    if (endpoint === 'sessions/list') return { sessions: [{ id: 'sample', billableTokens: 1200 }] };
+    if (endpoint === 'restart/preferences') return { available: true, nativeRecovery: true };
+    throw new Error('fixture failure');
+  });
+  installConnection(ctx, { transport: {
+    fetch: (path, init) => route.fetch(new Request(new URL(path, 'http://dsh.internal/'), init)),
+  } });
+  const { registrations } = await loadBundle();
+  const client = registrations[0].factory(factoryRequire);
+  client.apply(ctx);
+  const entry = key => {
+    const entries = slots.entriesOfSlot(key);
+    assert.equal(entries.length, 1, key);
+    return entries[0];
+  };
+  let open = true;
+  const row = entry(menu).component({
+    sessionId: 'sample', displayTitle: 'Sample',
+    [standardHookPropName('menuOpenState')]: () => [open, next => { open = next; }],
+  });
+  row.props.children.props.onClick();
+  assert.equal(open, false);
+  const dialog = entry(overlay).component(entry(overlay).inject());
+  assert.equal(dialog.props.initialTargetId, 'sample');
+  const list = await dialog.props.rpc('sessions/list', {});
+  assert.equal(list.ok, true);
+  assert.equal(client.describeSessionRow(list.value.sessions[0]).costText, '1.2k tok');
+  const settings = await entry(general).inject().rpc('restart/preferences', {});
+  assert.equal(settings.value.nativeRecovery, true);
+  const failure = await dialog.props.rpc('sessions/send', {});
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'gateway/internal');
 });
