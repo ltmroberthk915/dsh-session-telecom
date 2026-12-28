@@ -1,0 +1,270 @@
+diff --git a/docs/user/session-control.i18n.yaml b/docs/user/session-control.i18n.yaml
+index eb0363a..00926de 100644
+--- a/docs/user/session-control.i18n.yaml
++++ b/docs/user/session-control.i18n.yaml
+@@ -18,8 +18,8 @@
+   en: cd0ff4e2ee3fec46
+   zh: 5f21e4c4d7ef8097
+ /send-a-message-to-another-session/send-and-check-the-receipt:
+-  en: 2a74a421d25909b5
+-  zh: 8918fe0833eef196
++  en: 9286d4eb9688a55b
++  zh: 248ee8db5571838b
+ /send-a-message-to-another-session/delivery-limits:
+   en: 51f667e2fc1247d5
+   zh: e7fc0609224f3e82
+diff --git a/docs/user/session-control.md b/docs/user/session-control.md
+index c60a17c..d2925c4 100644
+--- a/docs/user/session-control.md
++++ b/docs/user/session-control.md
+@@ -56,7 +56,7 @@ The tool description instructs the Agent to send only when you explicitly ask it
+ 
+ Replace the placeholder with a real Session id other than the caller's own. The message must contain non-whitespace text. The recipient records the calling Session as the sender; the tool does not accept a sender override.
+ 
+-A successful result contains `message_id`. It confirms inbox insertion, without waiting for a reply or completion. Target cancellation or disposal can leave the message unprocessed. A running recipient receives steering input at its next input opportunity; an idle recipient starts a turn; an inactive recipient resumes its conversation before accepting the message and then stays loaded, like a Session opened in the Web UI.
++A successful result contains `message_id`. It confirms inbox insertion, without waiting for a reply or completion. Target cancellation or disposal can leave the message unprocessed. By default, a busy recipient reads the message at its next input opportunity (`mode: "steer"`). To let it finish the current turn first, add `"mode": "queue"` to the arguments. Both modes start a turn for an idle recipient. An inactive recipient resumes its conversation before accepting the message and then stays loaded, like a Session opened in the Web UI.
+ 
+ <a id="delivery-limits"></a>
+ ## Delivery limits
+diff --git a/docs/user/session-control.zh.md b/docs/user/session-control.zh.md
+index be9ea5a..2f09635 100644
+--- a/docs/user/session-control.zh.md
++++ b/docs/user/session-control.zh.md
+@@ -56,7 +56,7 @@ pnpm dsh --profile web --patch apps/cli/config/examples/session-control.overlay.
+ 
+ 将占位符替换为调用方自身之外的真实 Session id。消息必须包含非空白文本。接收方记录的发送者是调用方 Session；工具不接受发送者覆盖参数。
+ 
+-成功结果包含 `message_id`。它确认消息已进入收件箱，不等待回复或任务完成。目标取消或释放可能使消息未被处理。运行中的接收方在下一次可接收输入时获得 steer 输入；空闲接收方开始一轮；不在线的接收方先恢复对话再接收消息，之后像在 Web UI 中打开的 Session 一样保持加载。
++成功结果包含 `message_id`。它确认消息已进入收件箱，不等待回复或任务完成。目标取消或释放可能使消息未被处理。运行中的接收方默认在下一次可接收输入时读取消息（`mode: "steer"`）。如需让接收方先完成当前轮次，在参数中加入 `"mode": "queue"`。两种模式都会让空闲接收方开始一轮。不在线的接收方先恢复对话再接收消息，之后像在 Web UI 中打开的 Session 一样保持加载。
+ 
+ <a id="delivery-limits"></a>
+ ## 投递限制
+diff --git a/packages/session/tool-session-control/README.i18n.yaml b/packages/session/tool-session-control/README.i18n.yaml
+index ec67403..27004da 100644
+--- a/packages/session/tool-session-control/README.i18n.yaml
++++ b/packages/session/tool-session-control/README.i18n.yaml
+@@ -9,8 +9,8 @@
+   en: d522d0ef201dca36
+   zh: f5e375625963c98d
+ /deepseek-ai-dsh-tool-session-control/summary:
+-  en: d83deb58d48a6937
+-  zh: 8d91a615c51701f1
++  en: bd2f2b65dd364bc8
++  zh: 9212c205088318a3
+ /deepseek-ai-dsh-tool-session-control/table-of-contents:
+   en: d152484eb41ac6b4
+   zh: 1db86285abf6c499
+@@ -24,11 +24,11 @@
+   en: cc0526571182c415
+   zh: 1bd2612059818c40
+ /deepseek-ai-dsh-tool-session-control/use-this-package/delivery-and-failures:
+-  en: 26bac95a60ebbdc2
+-  zh: 290c8c32e5224e23
++  en: 34f14c7ce90a47e2
++  zh: 21ed063dc9a9ec0f
+ /deepseek-ai-dsh-tool-session-control/understand-the-implementation:
+-  en: 80ea89418f150059
+-  zh: f2dd7f0a62753d76
++  en: f48503675d91ff30
++  zh: c8c706c9c9dad0b1
+ /deepseek-ai-dsh-tool-session-control/understand-the-implementation/source-map:
+   en: 1a30357273bab5cf
+   zh: 6346418a136ae0fa
+@@ -54,14 +54,14 @@
+   en: 954e51e410125348
+   zh: 7d23b00c1877c9dc
+ /deepseek-ai-dsh-tool-session-control/model-experience/delivered-message/what-the-model-sees:
+-  en: a16a6e99d1351fba
+-  zh: 90488a8b6326c136
++  en: 8dba9c820c8caf0a
++  zh: 0f49a59a90e32e88
+ /deepseek-ai-dsh-tool-session-control/model-experience/delivered-message/token-effect:
+   en: 53fb39e73cf63d85
+   zh: 5fd2edca105455cb
+ /deepseek-ai-dsh-tool-session-control/model-experience/delivered-message/kv-cache-effect:
+-  en: 051ca7e6b5221bf7
+-  zh: f01d7733e8329a3b
++  en: c104f0306ed44eaf
++  zh: 9672e2b2b39ab7e9
+ /deepseek-ai-dsh-tool-session-control/known-limitations-and-deferred-work:
+   en: d54e4370b559afe4
+   zh: 4b68fc52556cc63d
+diff --git a/packages/session/tool-session-control/README.md b/packages/session/tool-session-control/README.md
+index 5394799..844be2a 100644
+--- a/packages/session/tool-session-control/README.md
++++ b/packages/session/tool-session-control/README.md
+@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
+ 
+ ## Summary
+ 
+-Let an Agent in a Web profile send a message to another ordinary Session, including one in a different Workspace or directory, and continue working once the recipient accepts it. A running recipient reads the message at its next input boundary; an idle recipient starts a turn, and an inactive recipient resumes first. The recipient sees the calling Session as the sender. The tool is off by default, exists only in Web compositions, and never waits for a reply; subagent targets are unavailable to this tool.
++Let an Agent in a Web profile send a message to another ordinary Session, including one in a different Workspace or directory, and continue working once the recipient accepts it. A busy recipient reads the message at its next input opportunity by default. Set `mode` to `queue` to defer it to the next turn. An idle recipient starts a turn, and an inactive recipient resumes first. The recipient sees the calling Session as the sender. The tool is off by default, exists only in Web compositions, and never waits for a reply; subagent targets are unavailable to this tool.
+ 
+ ## Table of Contents
+ 
+@@ -42,7 +42,7 @@ The package declares no `Config` fields. It injects `ctx.tools`, `ctx.sessionCon
+ 
+ ### Delivery and failures
+ 
+-Call `session_send_message({ session_id: "target-id", message: "Please review the result." })` to obtain `{ "message_id": "accepted-message-id" }`. The receipt confirms that the target inbox accepted the message as steering input; it does not mean that the recipient ran or replied. The tool resolves the target with `ctx.sessionController.resolveAgent()`: a live Agent is reused, concurrent callers share one cold restoration, and the Session controller keeps a restored Agent resident like a Session opened in the GUI.
++Call `session_send_message({ session_id: "target-id", message: "Please review the result." })` to obtain `{ "message_id": "accepted-message-id" }`. The receipt confirms inbox acceptance in either mode. It gives no guarantee that the recipient ran or replied. The tool resolves the target with `ctx.sessionController.resolveAgent()`: a live Agent is reused, concurrent callers share one cold restoration, and the Session controller keeps a restored Agent resident like a Session opened in the GUI.
+ 
+ | Condition | Result |
+ |---|---|
+@@ -63,7 +63,7 @@ Call `session_send_message({ session_id: "target-id", message: "Please review th
+ <details>
+ <summary>Implementation internals — click to expand</summary>
+ 
+-The tool takes the sender from the runtime's calling Agent, so the model cannot choose a sender identity. It checks the Workspace registry's archive list, waits for the Session controller's activation while racing the caller's signal, then rechecks cancellation and the archive list. It builds the message with the `agent-message` source that `@deepseek-ai/dsh-subagent` declares, records the caller's `senderSessionId`, prefixes the text with `Session <caller session id> sent a message: `, and calls `steer()` on the target. The prefix differs from the `Agent <name> sent a message: ` prefix of `send_message`, whose names resolve only inside one subagent tree. Inbox failures propagate unchanged. The [tool pipeline](../../core/tools/README.md) applies its ordinary cancellation behavior. The Host presenter shows the target id and message text; the [Web tool card](../../client/ui-tool/README.md) derives the accepted state and message ID from the recorded result.
++The tool takes the sender from the runtime's calling Agent, so the model cannot choose a sender identity. It checks the Workspace registry's archive list, waits for the Session controller's activation while racing the caller's signal, then rechecks cancellation and the archive list. It builds the message with the `agent-message` source that `@deepseek-ai/dsh-subagent` declares, records the caller's `senderSessionId`, prefixes the text with `Session <caller session id> sent a message: `, and calls `followup()` for `mode: "queue"` or `steer()` for `mode: "steer"` and omitted modes. The prefix differs from the `Agent <name> sent a message: ` prefix of `send_message`, whose names resolve only inside one subagent tree. Inbox failures propagate unchanged. The [tool pipeline](../../core/tools/README.md) applies its ordinary cancellation behavior. The Host presenter shows the target id and message text; the [Web tool card](../../client/ui-tool/README.md) derives the accepted state and message ID from the recorded result.
+ 
+ ### Source map
+ 
+@@ -106,7 +106,7 @@ Enabling or disabling the row changes the tool schema list and may invalidate re
+ 
+ #### What the model sees
+ 
+-The recipient receives one steering user message: a text block `Session <caller session id> sent a message: ` followed by the message text unchanged.
++The recipient receives one user message with a text block `Session <caller session id> sent a message: ` followed by the message text unchanged.
+ 
+ #### Token effect
+ 
+@@ -114,7 +114,7 @@ The recipient's history gains the prefix and the message text.
+ 
+ #### KV Cache effect
+ 
+-Append-only in the recipient; the message joins at its next input boundary without rewriting earlier messages.
++The recipient appends the message at the selected input boundary without rewriting earlier messages.
+ 
+ ## Known Limitations and Deferred Work
+ 
+diff --git a/packages/session/tool-session-control/README.zh.md b/packages/session/tool-session-control/README.zh.md
+index 46272c1..9348347 100644
+--- a/packages/session/tool-session-control/README.zh.md
++++ b/packages/session/tool-session-control/README.zh.md
+@@ -9,7 +9,7 @@ kind: "package-reference"
+ 
+ ## 概述
+ 
+-让 Web profile 中的 Agent 向另一个普通会话发送消息（包括位于其他 Workspace 或目录的会话），并在接收方接收后继续工作。运行中的接收方会在下一个输入边界读取消息；空闲接收方会开始一轮执行，不在线的接收方会先恢复。接收方看到的发送者是调用方会话。本工具默认关闭，只存在于 Web 组合中，且从不等待回复；subagent 目标对本工具不可用。
++让 Web profile 中的 Agent 向另一个普通会话发送消息（包括位于其他 Workspace 或目录的会话），并在接收方接收后继续工作。运行中的接收方默认在下一次可接收输入时读取消息。将 `mode` 设为 `queue` 可推迟到下一轮。空闲接收方会开始一轮执行，不在线的接收方会先恢复。接收方看到的发送者是调用方会话。本工具默认关闭，只存在于 Web 组合中，且从不等待回复；subagent 目标对本工具不可用。
+ 
+ ## 目录
+ 
+@@ -42,7 +42,7 @@ kind: "package-reference"
+ 
+ ### 投递与失败
+ 
+-调用 `session_send_message({ session_id: "target-id", message: "Please review the result." })` 可获得 `{ "message_id": "accepted-message-id" }`。回执确认目标收件箱已将该消息作为 steer 输入接收，不表示接收方已经运行或回复。工具通过 `ctx.sessionController.resolveAgent()` 解析目标：复用在线 Agent，并发调用方共享同一次冷恢复，Session 控制器会像对待在 GUI 中打开的会话一样让恢复出的 Agent 保持驻留。
++调用 `session_send_message({ session_id: "target-id", message: "Please review the result." })` 可获得 `{ "message_id": "accepted-message-id" }`。两种模式下，回执都只确认消息已进入目标收件箱，无法保证接收方已经运行或回复。工具通过 `ctx.sessionController.resolveAgent()` 解析目标：复用在线 Agent，并发调用方共享同一次冷恢复，Session 控制器会像对待在 GUI 中打开的会话一样让恢复出的 Agent 保持驻留。
+ 
+ | 条件 | 结果 |
+ |---|---|
+@@ -63,7 +63,7 @@ kind: "package-reference"
+ <details>
+ <summary>实现细节 — 点击展开</summary>
+ 
+-工具从运行时的调用智能体获取发送者，因此模型无法选择发送者身份。它先检查 Workspace 注册表的归档列表，在与调用方取消信号竞争的同时等待 Session 控制器完成激活，随后再次检查取消状态和归档列表。它使用 `@deepseek-ai/dsh-subagent` 声明的 `agent-message` 来源构造消息，记录调用方的 `senderSessionId`，在正文前加上 `Session <caller session id> sent a message: ` 前缀，然后对目标调用 `steer()`。该前缀不同于 `send_message` 的 `Agent <name> sent a message: `：后者的名称只能在同一棵 subagent 树内解析。收件箱失败原样传播。[工具流水线](../../core/tools/README.zh.md)沿用普通取消行为。Host 展示器显示目标 id 和消息正文；[Web 工具卡片](../../client/ui-tool/README.zh.md)从已记录的结果中推导接收状态和消息 ID。
++工具从运行时的调用智能体获取发送者，因此模型无法选择发送者身份。它先检查 Workspace 注册表的归档列表，在与调用方取消信号竞争的同时等待 Session 控制器完成激活，随后再次检查取消状态和归档列表。它使用 `@deepseek-ai/dsh-subagent` 声明的 `agent-message` 来源构造消息，记录调用方的 `senderSessionId`，在正文前加上 `Session <caller session id> sent a message: ` 前缀，然后在 `mode: "queue"` 时调用 `followup()`，在 `mode: "steer"` 或省略 `mode` 时调用 `steer()`。该前缀不同于 `send_message` 的 `Agent <name> sent a message: `：后者的名称只能在同一棵 subagent 树内解析。收件箱失败原样传播。[工具流水线](../../core/tools/README.zh.md)沿用普通取消行为。Host 展示器显示目标 id 和消息正文；[Web 工具卡片](../../client/ui-tool/README.zh.md)从已记录的结果中推导接收状态和消息 ID。
+ 
+ ### 源码地图
+ 
+@@ -106,7 +106,7 @@ kind: "package-reference"
+ 
+ #### 模型看到什么
+ 
+-接收方收到一条 steer 用户消息：文本块 `Session <caller session id> sent a message: `，后接原样保留的消息正文。
++接收方收到一条用户消息，开头是文本块 `Session <caller session id> sent a message: `，后接原样保留的消息正文。
+ 
+ #### Token 影响
+ 
+@@ -114,7 +114,7 @@ kind: "package-reference"
+ 
+ #### KV Cache 影响
+ 
+-在接收方只追加；消息在其下一个输入边界加入，不会改写之前的消息。
++接收方按所选模式在相应的输入边界追加消息，不会改写之前的消息。
+ 
+ ## 已知限制与后续工作
+ 
+diff --git a/packages/session/tool-session-control/src/index.ts b/packages/session/tool-session-control/src/index.ts
+index bcb008f..9916603 100644
+--- a/packages/session/tool-session-control/src/index.ts
++++ b/packages/session/tool-session-control/src/index.ts
+@@ -81,6 +81,11 @@ export function apply(ctx: Context): void {
+         required: true,
+         description: 'Nonblank message to deliver.',
+       },
++      mode: {
++        type: 'string',
++        enum: ['steer', 'queue'],
++        description: 'For a busy recipient, steer delivers at the next input opportunity (default) and queue defers delivery to the next turn. Both return on inbox acceptance.',
++      },
+     },
+     output: {
+       schema: {
+@@ -124,7 +129,8 @@ export function apply(ctx: Context): void {
+         content: [{ type: 'text', text: `Session ${caller.id} sent a message: ` }, { type: 'text', text: args.message }],
+         source: { kind: 'agent-message', form: 'relay', senderSessionId: caller.id },
+       })
+-      found.agent.steer(message)
++      if (args.mode === 'queue') found.agent.followup(message)
++      else found.agent.steer(message)
+       return { message_id: message.id }
+     },
+   }))
+diff --git a/packages/session/tool-session-control/tests/tool-session-control.spec.ts b/packages/session/tool-session-control/tests/tool-session-control.spec.ts
+index 8674fa2..f3e27b9 100644
+--- a/packages/session/tool-session-control/tests/tool-session-control.spec.ts
++++ b/packages/session/tool-session-control/tests/tool-session-control.spec.ts
+@@ -88,6 +88,41 @@ describe('Session message tool', () => {
+     expect(agentMessages(caller)).toEqual([])
+   })
+ 
++  it.each([
++    [undefined, 'next-step'],
++    ['steer', 'next-step'],
++    ['queue', 'next-turn'],
++  ] as const)('routes mode %s to %s and returns the inserted message id', async (mode, lane) => {
++    const { ctx, caller, target } = await setup()
++    const result = await call(ctx, {
++      session_id: target.id, message: 'Review the result.', ...(mode === undefined ? {} : { mode }),
++    }, caller)
++    await target.whenIdle()
++    const insertions = target.session.snapshotEvents().flatMap(event =>
++      event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0 ? [event.data] : [],
++    )
++    expect(insertions).toMatchObject([{
++      target: lane,
++      inserted: [{ source: { kind: 'agent-message', form: 'relay', senderSessionId: caller.id } }],
++    }])
++    const messages = agentMessages(target)
++    expect(messages).toHaveLength(1)
++    const message = messages[0]!
++    expect(message.id).toBe(insertions[0]!.inserted[0]!.id)
++    expect(result).toMatchObject({
++      isError: false,
++      content: [{ type: 'text', text: JSON.stringify({ message_id: message.id }) }],
++    })
++  })
++
++  it('rejects an unknown mode before activating the target', async () => {
++    const { ctx, caller, resolveAgent } = await setup()
++    const result = await call(ctx, { session_id: 'recipient', message: 'Review.', mode: 'later' }, caller)
++    expect(result).toMatchObject({ isError: true })
++    expect(result.content).toMatchObject([{ type: 'text', text: expect.stringContaining('mode') }])
++    expect(resolveAgent).not.toHaveBeenCalled()
++  })
++
+   it.each(['', ' ', '\t\n'])('rejects a blank message before activation (%j)', async (message) => {
+     const { ctx, caller, resolveAgent } = await setup()
+     const result = await call(ctx, { session_id: 'recipient', message }, caller)
+@@ -204,7 +239,7 @@ describe('Session message tool', () => {
+       content: [{ type: 'text', text: 'Review this' }],
+     })
+     const schema = projectToolSchema(tool, false)
+-    expect(Object.keys(schema.parameters.properties ?? {})).toEqual(['session_id', 'message'])
++    expect(Object.keys(schema.parameters.properties ?? {})).toEqual(['session_id', 'message', 'mode'])
+     expect(schema.parameters.required).toEqual(['session_id', 'message'])
+     await fiber.dispose()
+     expect(ctx.tools.get('session_send_message')).toBeUndefined()
