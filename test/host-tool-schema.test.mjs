@@ -1,225 +1,116 @@
-// 工具 schema 对**内核真源**的核对：用真实 @deepseek-ai/dsh-tools 的 defineTool 注册一次
-// session_telecom，证明宿主启动时不会因为 schema 被 DSL 拒绝而静默丢工具。
-//
-// 为什么必须有这个文件：`test/host-tool.test.mjs` 用的是 stub defineTool，而真机实测踩过一次
-//   JsonSchemaError: schema.required is not supported by the value schema DSL
-// —— stub 全绿、真机注册失败。所以这里做的是 stub 做不到的事：让**真源**来判。
-//
-// 内核包在工作区里解析不到（profiles/node_modules 不是 workspace 的祖先目录），
-// 因此从插件在 profile 里的真实落点 createRequire 解析；解析不到就 skip（CI 无内核时不算失败）。
+// Exercise the real 0.4 compiler and output validator without starting a Host.
+// Point DSH_KERNEL_ROOT at the corresponding node_modules (Electron for app.asar).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { createSessionTelecomTool, createRestartTool, registerSessionTelecomTool } from '../lib/tool.js';
 
-const PLUGIN_DIR = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
-const PROFILE_ANCHORS = [
-  join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-session-telecom', 'package.json'),
-  join(homedir(), '.dsh', 'profiles', 'web', 'node_modules', 'dsh-session-telecom', 'package.json'),
-];
+const root = process.env.DSH_KERNEL_ROOT ?? join(homedir(), '.dsh', 'profiles', 'node_modules');
+const dir = join(root, '@deepseek-ai', 'dsh-tools');
+const manifest = join(dir, 'package.json');
+const version = existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).version;
+const supported = version === '0.4.0-rc.1';
+if (process.env.DSH_KERNEL_ROOT) assert.equal(version, '0.4.0-rc.1', 'DSH_KERNEL_ROOT 必须指向 0.4.0-rc.1 的 node_modules');
+const { defineTool, validateJsonSchemaValue, projectToolSchema } = supported
+  ? await import(pathToFileURL(join(dir, 'lib', 'index.js')).href) : {};
+const hostTest = (name, fn) => test(name, { skip: supported ? false : 'Set DSH_KERNEL_ROOT to DSH 0.4.0-rc.1 node_modules' }, fn);
 
-/** 解析真实 dsh-tools；都拿不到就返回 undefined（调用方 skip）。 */
-function resolveRealTools() {
-  if (process.env.DSH_KERNEL_ROOT) {
-    return join(process.env.DSH_KERNEL_ROOT, '@deepseek-ai', 'dsh-tools', 'lib', 'index.js');
-  }
-  for (const anchor of PROFILE_ANCHORS) {
-    if (!existsSync(anchor)) continue;
-    try {
-      const req = createRequire(pathToFileURL(anchor));
-      return req.resolve('@deepseek-ai/dsh-tools');
-    } catch {
-      /* 试下一个 */
-    }
-  }
-  return undefined;
-}
-
-const realToolsPath = resolveRealTools();
-
-test('真实 defineTool 接受 session_telecom 的参数与输出 schema', async (t) => {
-  if (realToolsPath === undefined) {
-    t.skip('本机解析不到 @deepseek-ai/dsh-tools（未安装到任何 profile）→ 跳过真源核对');
-    return;
-  }
-  const { defineTool } = await import(pathToFileURL(realToolsPath).href);
-  assert.equal(typeof defineTool, 'function', 'dsh-tools 必须导出 defineTool');
-
-  const { createSessionTelecomTool } = await import(new URL('../lib/tool.js', import.meta.url).href);
-  const tool = createSessionTelecomTool({
-    toolkit: { ctx: { sessions: { get: id => id === 's-read' ? {
-      header: { id, cwd: 'fixture-workspace' },
-      snapshotEvents: () => [{ type: 'assistant/message', seq: 0, time: 1, data: { message: { content: [{ type: 'text', text: 'handoff fixture' }] } } }],
-    } : undefined } } },
-    defineTool,
-    createRegistry: () => ({ list: async () => ({ sessions: [], costTotals: {} }) }),
-    deliver: async () => ({ delivered: true, live: true }),
-  });
-
-  assert.equal(tool.name, 'session_telecom');
-  assert.equal(typeof tool.execute, 'function');
-  assert.equal(typeof tool.output?.render, 'function');
-  // defineTool 已经把作者 schema 编译成 JSON Schema；能建出来就说明 DSL 认可
-  assert.equal(typeof tool.parameters, 'object');
-  assert.equal(typeof tool.output?.schema, 'object');
-
-  // 真跑一次 list：走 defineTool 包装后的 execute（含参数校验），确认不回 null / 不抛
-  const value = await tool.execute({ action: 'list' }, {});
-  assert.equal(value.ok, true);
-  assert.equal(value.action, 'list');
-  assert.equal(JSON.stringify(value).includes('null'), false, '回执里不许出现 null（DSL 输出类型不允许）');
-  const read = await tool.execute({ action: 'read', sessionId: 's-read' }, {});
-  assert.equal(read.ok, true);
-  assert.match(read.transcript.text, /handoff fixture/);
-  assert.equal(JSON.stringify(read).includes('null'), false);
-  assert.equal(Array.isArray(tool.output.render({ action: 'read' }, read)), true);
-
-  // 参数越界要被内核 DSL 拦下（enum 之外的值）
-  await assert.rejects(() => tool.execute({ action: 'nope' }, {}), 'action 不在 enum 里必须被拒');
-});
-
-test('真实 defineTool：list 的 render 产物满足内核 content 组装路径（不许是裸字符串）', async (t) => {
-  // 真机事故：`Error: content.some is not a function`。
-  // 根因链（内核次序，dsh-tools/lib/index.js）：
-  //   createSuccessResult:3548-3552  content === output.render(...)   ← content 就是 render 的返回值
-  //   postExecute:3504               tools/post-execute 的消费者先读 result.content
-  //                                  （dsh-spill-policy/lib/index.js:240-241 原文 `content.some(...)`）
-  //   finishScheduledExecution:3391  applyFinalContent → finalizeContent  ← 跑到这里已经太晚
-  //   ptc commit:1384                result.content.some((block) => block.type === "image")
-  // 所以 render 必须直接回块数组；这里按上面四步的**真实形状与次序**核一遍。
-  if (realToolsPath === undefined) {
-    t.skip('本机解析不到 @deepseek-ai/dsh-tools → 跳过真源核对');
-    return;
-  }
-  const { defineTool } = await import(pathToFileURL(realToolsPath).href);
-  const { createSessionTelecomTool } = await import(new URL('../lib/tool.js', import.meta.url).href);
-  const tool = createSessionTelecomTool({
-    toolkit: { ctx: {} },
+function fixtureTool() {
+  const session = {
+    header: { id: 's-read', cwd: 'fixture-workspace' },
+    snapshotEvents: () => [{ type: 'assistant/message', seq: 0, time: 1, data: { message: { content: [{ type: 'text', text: 'handoff fixture' }] } } }],
+  };
+  return createSessionTelecomTool({
+    toolkit: { ctx: { sessions: { get: id => id === session.header.id ? session : undefined } } },
     defineTool,
     createRegistry: () => ({
       list: async () => ({
-        sessions: [{ id: 's-self', title: '本会话', updatedAt: 2, live: true, running: false, archived: false, tokens: 4500, billableTokens: 1000, cacheHitRate: 0.75, contextLoad: 0.2 }],
+        sessions: [{ id: 's-self', title: '本会话', updatedAt: 2, live: true, tokens: 4500, billableTokens: 1000, cacheHitRate: 0.75, contextLoad: 0.2 }],
         costTotals: { tokens: 4500, billableTokens: 1000, cacheHitRate: 0.75, sessionsWithUsage: 1 },
       }),
     }),
+    deliver: async () => ({
+      delivered: true, live: false, wake: 'tool', wakeArmed: true, wakeFired: false,
+      persisted: false, messageId: 'msg', requestId: 'req', senderSessionId: 's-self',
+    }),
   });
+}
 
-  const exec = { name: 'session_telecom', callId: 'c-contract', agent: { session: { header: { id: 's-self' } } } };
-  const args = { action: 'list' };
+async function check(tool, args, exec = {}) {
   const value = await tool.execute(args, exec);
-  assert.equal(value.ok, true);
-
-  // ①② 内核 createSuccessResult:3548-3552：content === render 的返回值
+  assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value), []);
+  assert.equal(JSON.stringify(value).includes('null'), false);
   const content = tool.output.render(args, value);
-  assert.equal(Array.isArray(content), true, 'output.render 必须返回 ContentBlock[]，不能是裸字符串（否则 post-execute 消费者崩）');
-  assert.equal(content.length > 0, true);
-  for (const block of content) {
-    assert.equal(block.type, 'text');
-    assert.equal(typeof block.text, 'string');
+  // Host post-execute consumers call content.some() before any finalization.
+  assert.ok(Array.isArray(content));
+  assert.ok(content.length && content.every(block => block.type === 'text' && typeof block.text === 'string'));
+  return { value, text: content.map(block => block.text).join('') };
+}
+
+hostTest('0.4 defineTool validates every structured result and renders text blocks directly', async () => {
+  const tool = fixtureTool();
+  assert.equal(tool.name, 'session_telecom');
+  assert.equal(tool.finalizeContent, undefined);
+  const list = await check(tool, {}, { agent: { session: { header: { id: 's-self' } } } });
+  assert.equal(list.value.sessions[0].isSelf, true);
+  assert.match(list.text, /s-self/);
+  for (const action of ['read', 'peek']) {
+    const read = await check(tool, { action, sessionId: 's-read' });
+    assert.equal(read.value.ok, true);
+    assert.match(read.text, /handoff fixture/);
   }
-  assert.match(content.map((block) => block.text).join(''), /s-self/);
-
-  // ③ 内核 postExecute:3504 —— 消费者原文（spill-policy:240-241）：必须不抛
-  const decision = { kind: 'accept' };
-  const consumerContent = decision.content ?? content;
-  assert.doesNotThrow(() => consumerContent.some((block) => block.type === 'image'), '内容必须能被消费者 .some() 消费');
-
-  // ④ 内核 applyFinalContent:3399-3407 —— finalizeContent 是幂等兜底，不能把块数组打回字符串
-  const result = { isError: false, value, content };
-  const finalized = tool.finalizeContent === undefined ? undefined : tool.finalizeContent(exec, result);
-  const applied = finalized === undefined ? result : { ...result, content: finalized };
-  assert.equal(Array.isArray(applied.content), true, 'finalizeContent 之后仍必须是块数组');
-
-  // ⑤ 内核 ptc commit:1384 —— 真机抛错的那一行
-  assert.doesNotThrow(() => {
-    if (!applied.isError && applied.content.some((block) => block.type === 'image')) return;
-  }, '内核 ptc commit 的 result.content.some(...) 必须不抛');
+  const sent = await check(tool, { action: 'send', targetSessionId: 's-read', text: '测试', wake: 'tool' });
+  assert.equal(sent.value.delivered, true);
+  assert.match(sent.text, /messageId=msg/);
+  const error = await check(tool, { action: 'send' });
+  assert.equal(error.value.error.code, 'bad-request');
+  await assert.rejects(() => tool.execute({ action: 'nope' }, {}), { code: 'INVALID_ARGS' });
 });
 
-test('注册路径透传成本上限（外面配了必须真的生效）', async (t) => {
-  if (realToolsPath === undefined) {
-    t.skip('本机解析不到 @deepseek-ai/dsh-tools → 跳过');
-    return;
-  }
-  const { defineTool } = await import(pathToFileURL(realToolsPath).href);
-  const { registerSessionTelecomTool } = await import(new URL('../lib/tool.js', import.meta.url).href);
+hostTest('0.4 keeps the projected tool descriptions and parameter schemas compact', () => {
+  const tools = [fixtureTool(), createRestartTool(defineTool, {})];
+  const projection = tools.map(tool => projectToolSchema(tool, true));
+  assert.deepEqual(projection.map(tool => tool.name), ['session_telecom', 'session_telecom_restart']);
+  assert.ok(JSON.stringify(projection).length < 1600);
+  assert.ok(JSON.stringify(tools[0].output.schema).length < 2100);
+  assert.deepEqual(projection[1].parameters.required, ['text']);
+  assert.equal(projection[1].parameters.properties.installerPid.type, 'integer');
+});
 
+hostTest('0.4 restart checks required handoff text and forwards installerPid before concluding', async () => {
+  let concluded = 0;
+  const exec = { concludeTurn: () => concluded++ };
+  const tool = createRestartTool(defineTool, {
+    request: async (caller, text, pid) => {
+      assert.equal(caller, exec);
+      assert.equal(text, '验证新版本');
+      assert.equal(pid, 7123);
+      return 'restart-request';
+    },
+  });
+  await assert.rejects(() => tool.execute({ installerPid: 7123 }, exec), { code: 'INVALID_ARGS' });
+  assert.equal(concluded, 0);
+  const { value, text } = await check(tool, { text: '验证新版本', installerPid: 7123 }, exec);
+  assert.deepEqual(value, { armed: true, requestId: 'restart-request' });
+  assert.match(text, /安装成功/);
+  assert.equal(concluded, 1);
+});
+
+hostTest('注册路径透传成本上限', async () => {
   let captured;
   const ctx = {
     inject: (_names, callback) => callback({
-      effect: (fn) => {
-        fn();
-        return () => {};
-      },
-      tools: {
-        register: (tool) => {
-          captured = tool;
-          return () => {};
-        },
-      },
+      effect: fn => fn(),
+      tools: { register(tool) { captured = tool; return () => {}; } },
     }),
   };
-  const registered = registerSessionTelecomTool(ctx, { ctx: {} }, defineTool, { maxTextBytes: 128, listLimit: 3 });
-  assert.equal(registered, true);
-  assert.equal(captured?.name, 'session_telecom', '工具必须真的注册进 tools 服务');
-  // defineTool 已把作者参数表**编译**成 JSON Schema：{type:'object',properties:{...},additionalProperties:false}
-  assert.equal(captured.parameters.type, 'object');
-  assert.match(captured.parameters.properties.limit.description, /默认 3/, 'listLimit 要反映到参数描述');
-
-  // 配的 128 字节上限必须真的拦住 200 字节的正文（而不是仍用默认 32KB）
-  const value = await captured.execute({ action: 'send', targetSessionId: 's-x', text: 'x'.repeat(200) }, {});
+  assert.equal(registerSessionTelecomTool(ctx, { ctx: {} }, defineTool, { maxTextBytes: 128, listLimit: 3 }), true);
+  assert.equal(captured.name, 'session_telecom');
+  assert.match(captured.parameters.properties.limit.description, /默认 3/);
+  const { value } = await check(captured, { action: 'send', targetSessionId: 's-x', text: 'x'.repeat(200) });
   assert.equal(value.ok, false);
   assert.match(value.error.message, /exceeds 128 bytes/);
-});
-
-test('真实 defineTool：参数与输出都禁止 required（DSL 统一禁用），可选参数走运行时校验', async (t) => {
-  if (realToolsPath === undefined) {
-    t.skip('本机解析不到 @deepseek-ai/dsh-tools → 跳过');
-    return;
-  }
-  const { defineTool } = await import(pathToFileURL(realToolsPath).href);
-  // 实测结论（两条都验过）：`required` 在**参数表**与**输出 schema**里都被 DSL 拒绝
-  //   parameters.required must be a value schema object / schema.required is not supported
-  // 所以"哪些参数必填"只能靠工具自己在 execute 里判断（本插件的 session_telecom 正是这么做的：
-  // action=send 时才要求 targetSessionId/text，并且返回结构化 bad-request 而不是抛异常）。
-  const parameterSchema = { name: { type: 'string', description: '要回显的名字' } };
-  const probe = defineTool({
-    name: 'dsh_session_telecom_schema_probe',
-    description: 'schema probe',
-    parameters: parameterSchema,
-    output: {
-      schema: { type: 'object', additionalProperties: false, properties: { echo: { type: 'string' } } },
-      render: () => 'ok',
-    },
-    async execute(args) {
-      return { echo: String(args.name ?? '') };
-    },
-  });
-  assert.equal(probe.name, 'dsh_session_telecom_schema_probe');
-  // 缺参数不会被 DSL 拦（因为没有 required 概念），由工具自己决定行为
-  const missing = await probe.execute({}, {});
-  assert.equal(missing.echo, '', '缺参数时工具照常返回结构化结果');
-  const value = await probe.execute({ name: 'x' }, {});
-  assert.equal(value.echo, 'x');
-
-  // 反证：把 required 写进参数表会被真源拒绝（这正是我踩过的坑，锁成断言防回归）
-  assert.throws(
-    () => defineTool({
-      name: 'dsh_session_telecom_schema_probe_required',
-      description: 'should be rejected',
-      parameters: { name: { type: 'string' }, required: ['name'] },
-      output: {
-        schema: { type: 'object', additionalProperties: false, properties: { echo: { type: 'string' } } },
-        render: () => 'ok',
-      },
-      async execute() {
-        return { echo: '' };
-      },
-    }),
-    /required/,
-    '参数表里的 required 必须被真源拒绝',
-  );
 });

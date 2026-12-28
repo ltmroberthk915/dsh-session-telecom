@@ -329,7 +329,7 @@ test('DSH 0.4 browser modules accept the menu, overlay, settings and RPC respons
   if (!modules) return t.skip('Set DSH_KERNEL_ROOT or DSH_TEST_RUNTIME for the desktop client check');
   const host = (name, path) => readFile(join(modules, '@deepseek-ai', 'dsh-client-' + name, path), 'utf8');
   const { version } = JSON.parse(await host('connection', 'package.json'));
-  if (/^0\.[23]\./.test(version)) return t.skip('Requires the DSH 0.4 browser modules');
+  assert.match(version, /^0\.4\./, 'Run against the supported desktop browser modules');
   async function browserModule(name, file) {
     let registration;
     vm.runInNewContext(await host(name, 'lib/' + file), {

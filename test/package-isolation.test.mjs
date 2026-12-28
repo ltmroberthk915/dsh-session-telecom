@@ -13,24 +13,23 @@ test('package, lockfile and optional DSH peers declare the same supported releas
   assert.equal(root.version, pkg.version);
   assert.deepEqual(root.engines, pkg.engines);
   assert.deepEqual(root.peerDependencies, pkg.peerDependencies);
-  for (const peer of ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-tools']) {
-    assert.equal(pkg.peerDependencies[peer], pkg.engines.dsh);
-  }
-  for (const release of ['^0.2.0-rc.2', '^0.3.0-rc.1', '^0.4.0-rc.1']) {
-    assert.ok(pkg.engines.dsh.split(' || ').includes(release), release);
-  }
+  assert.equal(pkg.engines.dsh, '^0.4.0-rc.1');
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], pkg.engines.dsh);
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-llm'], undefined);
+  assert.deepEqual(root.peerDependenciesMeta, pkg.peerDependenciesMeta);
 });
 
-test('desktop loader accepts supported releases without exemptions and rejects untested 0.5', async t => {
+test('desktop loader accepts 0.4 and rejects older and untested release lines', async t => {
   const modules = process.env.DSH_KERNEL_ROOT;
   if (!modules) return t.skip('Set DSH_KERNEL_ROOT to test the packaged loader');
   const file = join(modules, '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js');
   const { evaluatePluginCompatibility } = await import(pathToFileURL(file));
-  if (!evaluatePluginCompatibility) return t.skip('Older host without a compatibility gate');
-  for (const release of ['0.2.0-rc.2', '0.3.0-rc.1', '0.4.0-rc.1', '0.4.0']) {
+  for (const release of ['0.4.0-rc.1', '0.4.0']) {
     assert.equal(evaluatePluginCompatibility(pkg, {}, release), undefined, release);
   }
-  assert.equal(evaluatePluginCompatibility(pkg, {}, '0.5.0-rc.1')?.exempted, false);
+  for (const release of ['0.2.0-rc.2', '0.3.0-rc.5', '0.3.0', '0.4.0-alpha.3', '0.5.0-rc.1']) {
+    assert.equal(evaluatePluginCompatibility(pkg, {}, release)?.exempted, false, release);
+  }
 });
 test('release has no automatic host dependencies', () => assertDependencyIsolation(pkg));
 test('regression: direct and optional DSH runtime copies are rejected', () => {

@@ -1,10 +1,3 @@
-// 面向模型的 `session_telecom` 工具：单测（stub ctx + 真正的 defineTool 语义）。
-//
-// 覆盖三件最容易出错的事：
-//   1) action 分发与参数校验（缺 targetSessionId / 缺 text / 超长文本）；
-//   2) 发送方身份取自 **exec.agent**，并且永远不是伪造的（拿不到就不带）；
-//   3) 失败一律是结构化 `{ok:false,error:{code,message}}`，**绝不抛异常**——
-//      工具抛异常会打断整轮，而"目标不存在"是模型该读到并自行纠正的事实。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -12,95 +5,11 @@ import { createSessionTelecomTool } from '../lib/tool.js';
 import { createSessionRegistry } from '../lib/session-registry.js';
 import { ToolkitError } from '../lib/errors.js';
 
-/**
- * 假 defineTool —— 但**强制模拟真实 DSL 的两条校验路径**。
- *
- * 为什么不能是"照单全收"的 stub：真机实测踩过一次 —— 我在 output.schema 里写了 `required`，
- * stub 一路绿灯、单测全绿，而真实 @deepseek-ai/dsh-tools 的 defineTool 直接抛
- *   JsonSchemaError: schema.required is not supported by the value schema DSL
- * 于是宿主里工具根本注册不上。教训：stub 必须复刻它替身对象的**拒绝行为**，
- * 否则它只会掩盖缺陷（"a guard that cannot fail is a bug"）。
- *
- * 两条路径不同（dsh-tools/lib/index.js:686-785）：
- *   parameters → parameterSchemaSpecToJsonSchema：根节点是**隐式属性表**，
- *                不写 `type`，属性级允许 `required`（compilePropertyMap）；
- *   output     → valueSchemaSpecToJsonSchema：根节点必须显式 `type`，且**禁止 `required`**。
- * 标量只认 type/enum/const；`type` 必须是单个字符串，不能是数组。
- */
-const ANNOTATION_KEYS = ['description', 'title', 'default', 'examples'];
-
-function assertValueSchema(node, path) {
-  if (node === null || typeof node !== 'object' || Array.isArray(node)) {
-    throw new Error(`${path} must be a schema object`);
-  }
-  const type = node.type;
-  if (typeof type !== 'string') {
-    throw new Error(`${path}.type must be a single string (arrays are not supported by the DSL)`);
-  }
-  const allowed = (() => {
-    switch (type) {
-      case 'object': return [...ANNOTATION_KEYS, 'type', 'properties', 'additionalProperties'];
-      case 'array': return [...ANNOTATION_KEYS, 'type', 'items'];
-      case 'string': case 'number': case 'integer': case 'boolean': case 'null':
-        return [...ANNOTATION_KEYS, 'type', 'enum', 'const'];
-      case 'json': return [...ANNOTATION_KEYS, 'type'];
-      default: throw new Error(`${path}.type ${JSON.stringify(type)} is not a DSL type`);
-    }
-  })();
-  for (const key of Object.keys(node)) {
-    if (!allowed.includes(key)) throw new Error(`${path}.${key} is not supported by the value schema DSL`);
-  }
-  if (type === 'object') {
-    if (typeof node.additionalProperties !== 'boolean') {
-      throw new Error(`${path}.additionalProperties must be explicitly true or false`);
-    }
-    for (const [key, child] of Object.entries(node.properties ?? {})) {
-      assertValueSchema(child, `${path}.properties.${key}`);
-    }
-  }
-  if (type === 'array' && node.items !== undefined) {
-    assertValueSchema(node.items, `${path}.items`);
-  }
-}
-
-/** 参数表：根节点是隐式属性表，属性级允许 required。 */
-function assertParameterSchema(parameters, path) {
-  if (parameters === null || typeof parameters !== 'object' || Array.isArray(parameters)) {
-    throw new Error(`${path} must be a parameter map`);
-  }
-  if (parameters.type !== undefined) {
-    throw new Error(`${path}.type must not be declared on the parameter map root`);
-  }
-  for (const key of Object.keys(parameters)) {
-    if (key === 'required') {
-      if (!Array.isArray(parameters.required)) throw new Error(`${path}.required must be an array`);
-      continue;
-    }
-    assertValueSchema(parameters[key], `${path}.${key}`);
-  }
-  for (const name of parameters.required ?? []) {
-    if (parameters[name] === undefined) throw new Error(`${path}.required names unknown parameter ${name}`);
-  }
-}
-
+// Schema compilation and validation use the real host in host-tool-schema.test.mjs.
 function fakeDefineTool(options) {
-  assertParameterSchema(options.parameters, 'schema');
-  assertValueSchema(options.output.schema, 'schema');
-  return {
-    name: options.name,
-    description: options.description,
-    parameters: options.parameters,
-    render: options.output.render,
-    execute: options.execute,
-  };
+  return { ...options, render: options.output.render };
 }
 
-/**
- * render 的**契约是 ContentBlock[]**，不是字符串：内核把它当作 `result.content`
- * 交给 `tools/post-execute` 的消费者（dsh-spill-policy 会 `content.some(...)`），
- * 裸字符串会让整个工具调用崩成 `content.some is not a function`。
- * 所以断言前先把块数组拼回文本。
- */
 function renderText(tool, args, value) {
   const blocks = tool.render(args, value);
   if (!Array.isArray(blocks)) throw new Error(`output.render 必须返回块数组，实际是 ${typeof blocks}`);
@@ -121,21 +30,9 @@ function makeCtx({ sessions = [], titles = {}, listMetadata = {}, usage = {}, pr
       async listSessions() {
         return sessions.map((session) => ({ header: session.header, live: true, persisted: true }));
       },
-      async observeSession(sessionId) {
-        const known = liveById.get(sessionId);
-        if (known === undefined) {
-          const error = new Error(`session "${sessionId}" not found`);
-          error.code = 'SESSION_QUERY_SESSION_NOT_FOUND';
-          throw error;
-        }
-        return { header: known.header, projections: { values: {} } };
-      },
-      async load(sessionId) {
-        return this.observeSession(sessionId);
-      },
     },
     sessionProjections: {
-      cachedSnapshot(session, keys) {
+      getProjections(session, keys) {
         const values = {};
         if (keys === undefined || keys.includes('title')) values.title = titles[session.id] ?? null;
         if (keys === undefined || keys.includes('sessionListMetadata')) {
@@ -146,13 +43,7 @@ function makeCtx({ sessions = [], titles = {}, listMetadata = {}, usage = {}, pr
         return { asOfSeq: session.seq, values };
       },
     },
-    get(name) {
-      if (name === 'sessionQuery') return this.sessionQuery;
-      if (name === 'sessionProjections') return this.sessionProjections;
-      return undefined;
-    },
-    logger: () => ({ info() {}, warn() {}, error() {} }),
-    effect: () => () => {},
+    get(name) { return this[name]; },
   };
 }
 
@@ -313,9 +204,6 @@ test('成本上限可注入：maxTextBytes / listLimit 真的生效（不用改�
   assert.equal(ok.ok, true);
 
   // 2) 收紧清单条数 → 默认返回条数变少（参数描述里也应反映新默认值）
-  // 注意：stub 的 listMetadata 默认是 blank:true（= 从没跑过 turn 的会话），插件会照内核语义
-  // 把 blank 行整条过滤掉，所以这里必须显式给 blank:false —— 否则拿到的是空清单，
-  // 断言会误判成"limit 没生效"（这个坑踩过一次）。
   const sessions = [makeSession('s-1', { createdAt: 30 }), makeSession('s-2', { createdAt: 20 }), makeSession('s-3', { createdAt: 10 })];
   const ctx = makeCtx({
     sessions,
@@ -330,10 +218,10 @@ test('成本上限可注入：maxTextBytes / listLimit 真的生效（不用改�
   assert.equal(listed.sessions.length, 2, 'listLimit=2 时默认只回 2 条');
   assert.match(limited.parameters.limit.description, /默认 2/, '参数描述要反映配置后的默认值');
 
-  // 3) 默认值没被改坏
+  // 3) 无显式配置时使用精简默认值
   const normal = makeTool({ ctx });
   assert.equal((await normal.execute({ action: 'list' }, execFor('s-1'))).sessions.length, 3);
-  assert.match(normal.parameters.limit.description, /默认 20/);
+  assert.match(normal.parameters.limit.description, /默认 8/);
 });
 
 test('send：参数校验（缺目标 / 缺文本 / 超长）都是结构化错误，不是异常', async () => {
@@ -367,13 +255,58 @@ test('send：投递失败（目标不存在）→ ok:false + 原始 code，且�
   assert.match(renderText(tool, { action: 'send' }, value), /session\/not-found/);
 });
 
-test('send：投递时用 exec.agent 作为 self，因此目标行能正确标出 isSelf', async () => {
+test('send：仅取目标标题，不为回执再枚举所有会话', async () => {
   const ctx = makeCtx({
     sessions: [makeSession('s-caller', { createdAt: 5 }), makeSession('s-target', { createdAt: 9 })],
     titles: { 's-target': '收件会话' },
   });
+  let lists = 0;
+  ctx.sessionQuery.listSessions = async () => { lists++; return []; };
   const tool = makeTool({ ctx, deliver: async () => ({ delivered: true, live: true }) });
   const value = await tool.execute({ action: 'send', targetSessionId: 's-target', text: 'hi' }, execFor('s-caller'));
+  assert.equal(lists, 0);
   assert.equal(value.targetTitle, '收件会话');
   assert.match(renderText(tool, { action: 'send' }, value), /收件会话/);
+});
+
+test('default list is short, keeps exact IDs and usage, and filters before applying the limit', async () => {
+  const cwd = 'E:\\跨项目\\很长的目录名';
+  const sessions = Array.from({ length: 20 }, (_, i) => makeSession(`id-${i}`, { cwd, createdAt: 20 - i }));
+  const title = '🧪'.repeat(70);
+  const preview = '交接'.repeat(50);
+  for (const session of sessions) {
+    session.snapshotEvents = () => [{ type: 'assistant/message', time: 1, data: { message: { content: [{ type: 'text', text: preview }] } } }];
+  }
+  const titles = Object.fromEntries(sessions.map(session => [session.id, title]));
+  const tool = makeTool({ ctx: makeCtx({ sessions, titles }) });
+  const value = await tool.execute({}, execFor('id-0'));
+  assert.equal(value.sessions.length, 8);
+  assert.equal(value.sessions[0].title, title);
+  assert.equal(value.sessions[0].lastAssistantPreview, preview);
+  const text = renderText(tool, {}, value);
+  assert.equal(text.split(cwd).length, 2);
+  assert.doesNotMatch(text, /[\uD800-\uDFFF]/u);
+  assert.ok(text.length < 1550);
+  assert.match(text, /交接/);
+  assert.doesNotMatch(text, /id-8/);
+  assert.equal((await tool.execute({ limit: 20 }, {})).sessions.length, 20);
+  assert.equal((await tool.execute({ query: 'ID-19' }, {})).sessions[0].id, 'id-19');
+  const missing = { query: 'never-here' };
+  assert.match(renderText(tool, missing, await tool.execute(missing, {})), /停止查找.*委派/);
+});
+
+test('send forwards queue and tool wake requests but never sends a read-mode request', async () => {
+  const calls = [];
+  const tool = makeTool({ deliver: async (_ctx, payload) => {
+    calls.push(payload);
+    return { delivered: true, live: true, wake: payload.wake, wakeFired: payload.wake === 'tool' };
+  } });
+  const args = { action: 'send', targetSessionId: 'other', text: '回信' };
+  await tool.execute({ ...args, mode: 'queue' }, execFor('caller'));
+  assert.equal(calls[0].mode, 'queue');
+  const reply = await tool.execute({ ...args, wake: 'tool', expectReply: true }, execFor('caller'));
+  assert.match(renderText(tool, args, reply), /请求取消/);
+  assert.equal(calls[1].expectReply, true);
+  assert.equal((await tool.execute({ ...args, mode: 'raw' }, execFor('caller'))).error.code, 'bad-request');
+  assert.equal(calls.length, 2);
 });

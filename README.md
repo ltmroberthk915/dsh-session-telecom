@@ -1,52 +1,36 @@
 <p align="center">
   <img src="https://img.shields.io/npm/v/dsh-session-telecom?style=for-the-badge&color=4f46e5" alt="npm version">
-  <img src="https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x%20%7C%200.4.x-0ea5e9?style=for-the-badge" alt="DSH 0.2.x / 0.3.x / 0.4.x">
+  <img src="https://img.shields.io/badge/DSH-0.4.x-0ea5e9?style=for-the-badge" alt="DSH 0.4.x">
   <img src="https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge" alt="MIT">
 </p>
 
-<h1 align="center">dsh-session-telecom</h1>
+# dsh-session-telecom · 会话通话
 
-<p align="center"><b>跨目录、跨项目，两条 DSH 会话直接通话。</b><br>
-不用切窗口，不用复制粘贴——把「内置通话」装进任意 workspace。</p>
+在同一台 DSH 宿主上，查找其他项目的会话、查看进展和用量、收发消息。Windows 桌面还支持安装后续接原任务。
 
-> 你的前端会话在 A 目录，后端会话在 B 目录。现在它们可以像同一个团队一样互发消息、来回多轮。
+**1.8.3 适用于 DSH 0.4.0-rc.1 起的 0.4 系列 Desktop 和 Web。** DSH 0.2 和 0.3 用户请保留 1.8.2。发信依赖宿主的 `sessionController.prompt`，缺少服务时返回错误。请删除强制直连的 `delivery: "agents"` 配置。
 
----
-
-## 📂 为什么需要它
-
-DSH 0.4 可以全文搜索历史会话，也可以用 `@` 引用其他会话。已知目标 ID、只需发送普通文本时，可以启用官方工具 `session_send_message`。
-
-要先对比多个项目的活动状态和用量，再决定发给谁，可以从会话右键菜单打开本插件。模型还可以通过 `session_telecom` 按目录或标题查找会话，读取最新回答和最近用户指令。查看历史不会启动目标会话。
-
-## ✨ 它能做什么
-
-- **📂 跨目录 / 跨项目通话** —— 项目 A 的会话 ↔ 项目 B 的会话，A→B→A→B 来回多轮；不用把上下文搬来搬去，也不用人工复制消息。
-- **🗣 与内置 `send_message` 同一条规则** —— 目标正在运行 → 消息在它的**下一个 step** 领取；目标空闲 → 直接为它**开一轮新 turn**；平等会话，没有谁是谁的爸爸。
-- **⚡ 工具级唤醒** —— 目标在执行长任务时，可用 `wake:"tool"` 请求取消当前工具调用，让目标在下一个步骤读取消息。默认不打断。响应速度取决于工具如何处理取消信号。
-- **👀 只读查看，不吵醒对方** —— 会话清单（标题 / cwd / 最近活动 / 在线回答摘要 / token 与缓存命中）+ 只读 transcript（`summary` / `tail` / `raw`）。不唤醒目标、不占它的上下文。
-- **💬 回信不迷路** —— `expectReply` 自动附上可直接复制的回信通道，多轮对话也知道该回给谁。
-- **🧹 不给菜单添乱** —— 右键菜单里只留一行「发送消息到会话…」；「复制会话 ID」交给宿主官方菜单。
-
-## 🎬 30 秒上手
+## 安装与使用
 
 ```sh
-dsh plugin --profile desktop add dsh-session-telecom
+dsh plugin --profile desktop add dsh-session-telecom@1.8.3
 ```
 
-装好后重启宿主。之后：
+Web 用户把 `desktop` 换成 `web`。重启对应宿主后，在会话右键菜单选择「发送消息到会话…」，即可搜索目标、比较用量并选择投递时机。
 
-- 右键任意会话 → **发送消息到会话…**（带会话清单与用量）
-- 或让模型直接调用工具 `session_telecom`
+模型工具 `session_telecom` 支持下列独立调用。
 
-```json
-{"action":"list","limit":20}
-{"action":"read","sessionId":"目标会话完整 ID","last":5,"mode":"summary"}
-{"action":"send","targetSessionId":"目标会话完整 ID","text":"请继续这项工作"}
-{"action":"send","targetSessionId":"目标会话完整 ID","text":"先把结论给我","wake":"tool"}
+```jsonl
+{"action":"list","query":"后端"}
+{"action":"read","sessionId":"目标会话完整 ID"}
+{"action":"read","sessionId":"目标会话完整 ID","mode":"tail","last":3}
+{"action":"send","targetSessionId":"目标会话完整 ID","text":"当前轮次结束后请检查测试结果。","mode":"queue","expectReply":true}
+{"action":"send","targetSessionId":"目标会话完整 ID","text":"请先看这个阻塞问题。","wake":"tool"}
 ```
 
-**典型场景**：前端会话 ↔ 后端会话联调；调研会话 ↔ 实现会话交接；A 项目的 agent 把结论直接甩给 B 项目的 agent——跨目录、跨项目，一条工具调用搞定。
+- **查找和静默读取**。模型列表默认返回最近 8 条，可用 `limit` 调整。右键清单保留全部会话。`read`（别名 `peek`）不会唤醒目标。默认摘要最多 4 KiB，包含末次回答和最近用户指令。需要详情时用 `tail` 或 `raw`，默认上限 32 KiB。`last` 可选 1 至 50 条，默认 5 条。`raw` 只返回完整的 JSONL 记录。
+- **投递和回信**。目标忙时，默认的 `steer` 在下一个步骤投递，`queue` 等到下一轮。目标空闲时两者都会启动新一轮，可能产生费用。`expectReply` 附上回信地址，回执只确认接收。
+- **工具级唤醒**。`wake: "tool"` 只能搭配 `steer`，会向目标当前执行的工具调用发出取消请求，可能涉及并行调用。默认关闭。只有宿主确认该消息仍在下一步收件箱中时才尝试中断。
 
 ## 重启桌面后继续原会话
 
@@ -102,8 +86,7 @@ dsh plugin --profile desktop add dsh-session-telecom
 
 ## 🧪 兼容与开发
 
-- 兼容范围为 `^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-rc.1`。升级旧插件时请替换安装包，再完整重启桌面。无需开启版本豁免。
-- 桌面重启与原会话续接在 Windows 打包版 DSH Desktop 0.2.2-rc.5 上验收。
+- 支持范围为 `^0.4.0-rc.1`。请先确认宿主版本，升级后重启，无需开启版本豁免。
 - 运行 `npm ci` 和 `npm test` 可执行回归测试及内核契约对照。
 - 在 Windows 上将 `DSH_NODE_EXECUTABLE` 和 `DSH_TEST_RUNTIME` 分别指向桌面可执行文件和 `resources/app.asar/dsh`，运行 `node scripts/recovery-smoke.mjs`。测试使用临时 profile 和本地模拟模型，覆盖插件独立恢复、官方自动续跑、询问、关闭和主动交接。每种场景启动三个独立 Host 验证中断、恢复和再次启动。
 - `scripts/host-smoke.cjs` 使用单独的测试目录 `DSH_TEST_HOME` 和其中的 `profiles/probe`（设为 `DSH_TEST_PROFILE`）。测试 profile 需加载 `dsh-base`、`dsh-web-app` 与本插件，在 `agent-default-model` 中指定提供商 `telecom-regression` 和模型 `fixture`，禁用 `session-title-llm`。脚本在两个不同工作目录中验证列表、冷会话只读查询和一次带回信指引的发信。
@@ -111,6 +94,7 @@ dsh plugin --profile desktop add dsh-session-telecom
 
 ## 📝 更新日志
 
+- **1.8.3** 仅支持 DSH 0.4 系列。移除旧版鉴权、投影和自主投递路径，缩短工具定义、重启提示及回信附言。默认列出 8 条，摘要上限 4 KiB。保留跨项目静默读取、排队、唤醒、安装确认后续接和崩溃恢复去重。
 - **1.8.2** 适配 DSH 0.4.0-rc.1，修复重启工具因宿主移除提示词排序项而注册失败的问题，保留官方重启原因。摘要不再把会话引用和运行时提示列为用户指令。补充用量估算说明，完善冷会话恢复时的模型选择。
 - **1.8.1** 发布适配 DSH 0.3 的版本，更新插件简介和认证说明。Windows 默认启用崩溃恢复，可在「通用设置」关闭。启用官方会话续跑时，插件会将意外中断的会话交给官方处理。
 - **1.8.0** 新增 Windows 桌面崩溃恢复和通用设置开关。识别官方会话续跑、已入队的恢复消息及新回合，避免同一会话重复唤醒。

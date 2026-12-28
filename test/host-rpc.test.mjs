@@ -1,49 +1,23 @@
-// host 半单测：不启动宿主、不联网、不起子进程。
-//
-// 跑法（DSH 沙箱里 `node --test` 会 spawn EPERM，必须直接跑文件）：
-//     node test/host-rpc.test.mjs
-// node:test 在进程内注册，直接跑输出一样，失败仍然非 0 退出。
-//
-// 覆盖：
-//   1. sessions/list：排除 blank、按 updatedAt 倒序、live/running/isSelf/archived/workspaceId
-//   2. sessions/send 两条路径：
-//        ① sessionController.prompt（默认首选）：入参形状 / requestId 幂等 / 三态错误码透传 /
-//           语义拒绝**不得**回退到自研路径
-//        ② 自研 agents 路径（R1 来源规则 + R2 所有权判定 + R3 resume 的 agentOptions/setup）
-//   3. 投递落盘：ctx.sessions.flush 被调用 + 回读确认；目标在忙时如实标 queued-inbox
-//   4. wire 层：信封形状、404/415/400、loopback 信任栅栏、**handler 抛错不得出现 500**
-//   5. apply：webServer.register 挂载（prefix 路由）+ ctx.effect 清理、
-//      无 webServer 回退 connection.rpc.handle、register 抛错不崩
-//   6. 环境解耦：profile / selfSessionId 的 env 兜底可注入（`{ env: {} }`），不读真实进程环境
-//
-// 环境铁律：DSH 沙箱里 `node --test` 会 spawn EPERM，**必须** `node test/host-rpc.test.mjs` 直接跑。
-
+// Offline Desktop/Web RPC contract and delivery tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
   apply,
-  buildRelayMessage,
   createSessionTelecom,
   createSessionRegistry,
   deliverToSession,
   detectProfile,
   envSelfSessionId,
-  hasSessionSubagentOwner,
   inject,
-  messageFactorySource,
   name,
-  normalizeDeliveryStrategy,
-  relaySourceFor,
   SESSION_TELECOM_ENDPOINTS,
   SESSION_TELECOM_ERROR_CODES,
   SESSION_TELECOM_RPC_CHANNEL,
-  useMessageFactory,
 } from '../lib/index.js';
-import { SESSION_TELECOM_OPAQUE_SOURCE } from '../lib/api.js';
+import { SESSION_TELECOM_SEND_MODES } from '../lib/api.js';
 import { attributionLine } from '../lib/deliver.js';
 import { endpointFromPath, sessionTelecomFetchHandler, toDisposer } from '../lib/web-rpc.js';
-import { fallbackCreateUserMessage } from '../lib/message.js';
 import { toWireError } from '../lib/errors.js';
 
 const CHANNEL = SESSION_TELECOM_RPC_CHANNEL;
@@ -60,11 +34,6 @@ function makeToolkit(ctx, options = {}) {
   return createSessionTelecom(ctx, { env: {}, ...options });
 }
 
-// ---------------------------------------------------------------- stub 世界
-
-/** 造一个假 Session：只需要 index.js / deliver.js 会碰到的那些成员。
- *  注意 cwd 必须用 null 表示「没有 cwd」——用默认参数会把它变成默认值（踩过一次）。
- *  origin / parentSession 用来构造 subagent 所有权场景（内核 header 字段）。 */
 function makeFakeSession({ id, createdAt, cwd = 'D:\\BuyKey\\ws', seq = 1, origin, parentSession }) {
   const header = { version: 4, id, createdAt, isSeeded: false };
   if (typeof cwd === 'string') header.cwd = cwd;
@@ -88,52 +57,14 @@ function makeFakeSession({ id, createdAt, cwd = 'D:\\BuyKey\\ws', seq = 1, origi
   };
 }
 
-/** 造一个假 Agent：driveOnEnqueue=true 模拟「idle 会话立刻被驱动起来写日志」。 */
-function makeFakeAgent(session, { status = 'idle', driveOnEnqueue = false } = {}) {
-  const agent = {
-    id: session.id,
-    session,
-    status,
-    inbox: { nextTurn: [], nextStep: [] },
-    calls: [],
-    /**
-     * 内核 Agent 接口里的真实方法（dsh-agent-loop/lib/index.js:800-814）：
-     *   followup(m) → send(m, 'next-turn', true)
-     *   steer(m)    → send(m, 'next-step', true)
-     *   inject(m)   → send(m, 'next-step', false)
-     * 所以只在 send 里记调用，跟着内核的调用链走，避免重复计数。
-     */
-    send(message, target, wakeup) {
-      agent.calls.push({ method: 'send', target, wakeup, message });
-      (target === 'next-step' ? agent.inbox.nextStep : agent.inbox.nextTurn).push(message);
-      if (wakeup && driveOnEnqueue) agent.commit(message);
-    },
-    followup(message) {
-      agent.send(message, 'next-turn', true);
-    },
-    steer(message) {
-      agent.send(message, 'next-step', true);
-    },
-    inject(message) {
-      agent.send(message, 'next-step', false);
-    },
-    /** 模拟 agent loop 的 step：把 inbox 的消息 append 成 user/message 事件。 */
-    commit(message) {
-      session.append('user/message', message, { surfaceOp: 'append' });
-    },
+function makeFakeAgent(session, { status = 'idle' } = {}) {
+  const calls = [];
+  return {
+    id: session.id, session, status, calls, inbox: { nextStep: [], nextTurn: [] },
+    steer: m => calls.push(['steer', m]), followup: m => calls.push(['followup', m]),
   };
-  return agent;
 }
 
-/**
- * 造一个假 cordis ctx。effect 语义按 cordis 4 的真实行为：ctx.effect(setup) 注册，
- * fiber 卸载时调用 setup 返回的 disposer。
- *
- * 新增可选服务用于三条修复点的验证：
- *   - sessionController：内核投递路径（prompt）的 stub，不传就退回自研 agents 路径；
- *   - agentDefaultModel / agentPresets：R3 组装 resume 的 agentOptions / setup；
- *   - presets + ownedBy：会话的 agentPreset 投影 与 agents.isOwnedBy 所有权关系。
- */
 function makeCtx({
   sessions = [],
   agents = [],
@@ -146,21 +77,14 @@ function makeCtx({
   pressure = {},
   /** 只用于"发信方存在性"判定的额外会话 id（不必是 live 会话）。 */
   knownSenderIds = [],
-  projectionCache,
   desktop = false,
   webServer,
   connection,
   autoFlush = true,
   sessionController,
-  agentDefaultModel,
-  agentPresets,
-  presets = {},
-  ownedBy = [],
 } = {}) {
   const liveById = new Map(sessions.map((session) => [session.id, session]));
   const agentById = new Map(agents.map((agent) => [agent.id, agent]));
-  // [childId, parentId] → 让 isOwnedBy(child, parentAgent) 返回 true（内核：store.get(id)?.owner === owner）
-  const owners = new Map(ownedBy.map(([childId, parentId]) => [childId, agentById.get(parentId)]));
   const sessionQuery = {
     listCalls: 0,
     async listSessions() {
@@ -169,26 +93,21 @@ function makeCtx({
         // live 由 sessions 表真实决定，不信 records 里写死的值（stub 的自洽性）
         .map((record) => ({ header: record.header, live: liveById.has(record.header?.id), persisted: record.persisted }));
     },
-    async observeSession(sessionId) {
-      const known = liveById.get(sessionId)
-        ?? (records ?? []).find((record) => record.header?.id === sessionId)
-        ?? (knownSenderIds.includes(sessionId) ? { header: { version: 4, id: sessionId, createdAt: 1 } } : undefined);
-      if (known === undefined) {
-        const error = new Error(`session "${sessionId}" not found`);
-        error.code = 'SESSION_QUERY_SESSION_NOT_FOUND';
-        throw error;
-      }
-      const header = known.header ?? known.session?.header;
-      // 与内核 presetForObservation 同源：observation.projections.values.agentPreset
-      const values = presets[header?.id] === undefined ? {} : { agentPreset: presets[header?.id] };
-      return { header, projections: { values } };
-    },
-    async load(sessionId) {
-      return sessionQuery.observeSession(sessionId);
+    async observeSession(id) {
+      const session = liveById.get(id);
+      if (!session) throw new Error('no session');
+      return { header: session.header, events: session.snapshotEvents() };
     },
   };
 
   const ctx = {
+    sessionController,
+    sessionPersistence: {
+      async stat(id) {
+        if (knownSenderIds.includes(id)) return { header: { id } };
+        return records?.find(record => record.header.id === id);
+      },
+    },
     sessions: {
       list: () => [...liveById.values()],
       get: (id) => liveById.get(id),
@@ -207,25 +126,15 @@ function makeCtx({
         agentById.set(agent.id, agent);
         return agent;
       },
-      /** 内核实现：dsh-agent/lib/types/index.js:360-362（store.get(id)?.owner === owner） */
-      isOwnedBy: (id, owner) => owners.get(id) === owner && owner !== undefined,
       async resume(options) {
         ctx.agents.resumeCalls.push(options);
-        const agent = ctx.agents.nextResume;
-        if (agent === undefined) {
-          const error = new Error(`session "${options.resumeSessionId}" not found`);
-          error.code = 'SESSION_QUERY_SESSION_NOT_FOUND';
-          throw error;
-        }
-        agentById.set(agent.id, agent);
-        return { agent };
+        throw new Error('direct resume is forbidden');
       },
       resumeCalls: [],
-      nextResume: undefined,
     },
     sessionQuery,
     sessionProjections: {
-      cachedSnapshot(session, keys) {
+      getProjections(session, keys) {
         const values = {};
         if (keys === undefined || keys.includes('title')) values.title = titles[session.id] ?? null;
         if (keys === undefined || keys.includes('sessionListMetadata')) {
@@ -242,12 +151,8 @@ function makeCtx({
     },
     get(name) {
       if (name === 'sessionQuery') return sessionQuery;
-      if (name === 'sessionProjectionCache') return projectionCache;
-      if (name === 'desktopProfiles') return desktop ? { profiles: [] } : undefined;
-      if (name === 'sessionController') return sessionController;
-      if (name === 'agentDefaultModel') return agentDefaultModel;
-      if (name === 'agentPresets') return agentPresets;
-      return undefined;
+      if (name === 'profileContext') return desktop ? { name: 'desktop' } : undefined;
+      return ctx[name];
     },
     logger: () => ({ info() {}, warn() {}, error() {} }),
     effects: [],
@@ -336,7 +241,7 @@ test('endpointFromPath 只认本通道下的合法段', () => {
   assert.equal(endpointFromPath(CHANNEL, `${CHANNEL}/a//b`), undefined);
 });
 
-test('契约：错误码含内核所有权三态，来源常量与投递策略冻结', () => {
+test('契约：错误码保留宿主拒绝原因，仅支持 steer 和 queue', () => {
   // 客户端按 code 分支：这两个是内核 RPC 层的所有权/写锁拒绝码，必须原样透传。
   assert.equal(SESSION_TELECOM_ERROR_CODES.agentBusy, 'session/agent-busy');
   assert.equal(SESSION_TELECOM_ERROR_CODES.writerHeld, 'session/writer-held');
@@ -344,118 +249,58 @@ test('契约：错误码含内核所有权三态，来源常量与投递策略�
   assert.equal(SESSION_TELECOM_ERROR_CODES.badRequest, 'bad-request');
   assert.equal(SESSION_TELECOM_ERROR_CODES.internal, 'gateway/internal');
   assert.ok(Object.isFrozen(SESSION_TELECOM_ERROR_CODES));
-  assert.deepEqual(SESSION_TELECOM_OPAQUE_SOURCE, { kind: 'user' });
-  assert.ok(Object.isFrozen(SESSION_TELECOM_OPAQUE_SOURCE));
-  for (const value of ['auto', 'prompt', 'agents']) {
-    assert.equal(normalizeDeliveryStrategy(value), value);
+  assert.deepEqual(SESSION_TELECOM_SEND_MODES, ['steer', 'queue']);
+  assert.ok(Object.isFrozen(SESSION_TELECOM_SEND_MODES));
+});
+
+test('a sender needs a verified identity, including when replies are requested', async () => {
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller, knownSenderIds: ['saved'] });
+  const toolkit = makeToolkit(ctx);
+  const req = { targetSessionId: 'recipient', text: 'hello' };
+  for (const senderSessionId of [undefined, null, '', 'missing', 'saved']) {
+    const result = await toolkit.sendMessage({ ...req, senderSessionId });
+    const sender = senderSessionId === 'saved' ? 'saved' : null;
+    assert.equal(result.senderSessionId, sender);
+    assert.equal(result.sourceKind, 'user');
+    assert.equal(result.senderApplied, false);
+    assert.equal('senderDropped' in result, senderSessionId === 'missing');
+    if (result.senderDropped) assert.deepEqual(result.senderDropped, { requested: 'missing', reason: 'unknown-session' });
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
+    assert.equal(controller.calls.at(-1).request.content[0].text, attributionLine(sender) + req.text);
   }
-  assert.equal(normalizeDeliveryStrategy('nonsense'), 'auto', '未知策略回退 auto');
-  assert.equal(normalizeDeliveryStrategy(undefined), 'auto');
-});
-
-test('createUserMessage 兜底与内核同形（role/id/content/source 且冻结）', () => {
-  const message = buildRelayMessage({ text: 'hi', senderSessionId: 's-sender', factory: fallbackCreateUserMessage });
-  assert.equal(message.role, 'user');
-  assert.equal(typeof message.id, 'string');
-  assert.ok(message.id.length > 0);
-  assert.deepEqual(message.content, [{ type: 'text', text: 'hi' }]);
-  assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 's-sender' });
-  assert.ok(Object.isFrozen(message));
-  assert.ok(Object.isFrozen(message.source));
-  assert.notEqual(buildRelayMessage({ text: 'a' }).id, buildRelayMessage({ text: 'a' }).id);
-});
-
-// ---------------------------------------------------------------- R1：来源不得伪造
-
-test('R1：没有发信方时绝不写空 senderSessionId，退回内核合法的 { kind:"user" }', () => {
-  // AgentMessageSource 声明 senderSessionId: SessionId（非空），格式校验器直接拒空串
-  // （dsh-session-format-v2-to-v3/lib/index.js:132），GUI 的 relaySender() 对空串返回 null
-  // 于是降级成 opaque 渲染（dsh-client-ui-chat/lib/client.js:741-744,860）。
-  const bare = buildRelayMessage({ text: 'x', factory: fallbackCreateUserMessage });
-  assert.deepEqual(bare.source, { kind: 'user' }, '无发信方 → 内核合法的 user 来源');
-  assert.equal('senderSessionId' in bare.source, false, 'user 来源里不许出现 senderSessionId 键');
-  assert.equal(bare.source.senderSessionId, undefined);
-
-  for (const empty of ['', null, undefined, 0, {}]) {
-    assert.deepEqual(
-      buildRelayMessage({ text: 'x', senderSessionId: empty, factory: fallbackCreateUserMessage }).source,
-      { kind: 'user' },
-      `senderSessionId=${JSON.stringify(empty)} 也必须退回 user 来源`,
-    );
+  const reply = await toolkit.sendMessage({ ...req, senderSessionId: 'saved', expectReply: true });
+  assert.equal(reply.senderSessionId, 'saved');
+  assert.match(controller.calls.at(-1).request.content[0].text, /targetSessionId="saved"/);
+  for (const stat of [() => undefined, () => ({ header: { id: 'wrong' } }), () => { throw new Error('offline'); }]) {
+    ctx.sessionPersistence.stat = stat;
+    await assert.rejects(toolkit.sendMessage({ ...req, senderSessionId: 'missing', expectReply: true }), { code: 'bad-request' });
   }
-
-  const withSender = buildRelayMessage({ text: 'x', senderSessionId: 's-real', factory: fallbackCreateUserMessage });
-  assert.deepEqual(withSender.source, { kind: 'agent-message', form: 'relay', senderSessionId: 's-real' });
-
-  // relaySourceFor 是同一个判断的薄封装，逐值对照
-  assert.deepEqual(relaySourceFor('s-real'), { kind: 'agent-message', form: 'relay', senderSessionId: 's-real' });
-  assert.deepEqual(relaySourceFor(''), { kind: 'user' });
-  assert.deepEqual(relaySourceFor(undefined), { kind: 'user' });
-  assert.notEqual(relaySourceFor(''), SESSION_TELECOM_OPAQUE_SOURCE, '返回副本，调用方改不脏冻结常量');
+  assert.equal(controller.calls.length, 6);
 });
 
-test('R1：经 RPC 投递时无发信方 → 目标日志里是 { kind:"user" }，且回执如实标注', async () => {
-  const target = makeFakeSession({ id: 's-r1', createdAt: 4 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-r1', text: '匿名投递' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivered, true);
-  assert.equal(result.value.sourceKind, 'user');
-  assert.equal(result.value.senderSessionId, null);
-  assert.equal(result.value.senderApplied, false);
-
-  const stored = target.snapshotEvents().find((event) => event.type === 'user/message');
-  assert.deepEqual(stored.data.source, { kind: 'user' }, '落盘来源里不能有空 senderSessionId');
+test('sender lookup races with cancellation and target archiving do not send', async () => {
+  const request = { targetSessionId: 'recipient', senderSessionId: 'saved', text: 'hi' };
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller });
+  const abort = new AbortController();
+  ctx.sessionPersistence.stat = () => { abort.abort(); };
+  await assert.rejects(deliverToSession(ctx, request, { signal: abort.signal }), { code: 'cancelled' });
+  ctx.sessionPersistence.stat = () => { ctx.workspaceRegistry.archivedSessionIds.push('recipient'); };
+  await assert.rejects(deliverToSession(ctx, request), { code: 'session/archived' });
+  assert.deepEqual(controller.calls, []);
 });
 
-test('R1：有发信方（且该会话真实存在）时才是 agent-message relay', async () => {
-  const target = makeFakeSession({ id: 's-r1b', createdAt: 4 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent], knownSenderIds: ['session-env-sender'] });
-  const result = await makeToolkit(ctx, { env: { DSH_SESSION_ID: 'session-env-sender' } })
-    .dispatch(ENDPOINTS.send, { targetSessionId: 's-r1b', text: '带身份' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.senderSessionId, 'session-env-sender', '没显式给 sender 时用 DSH_SESSION_ID 兜底');
-  assert.equal(result.value.senderApplied, true);
-  assert.equal(result.value.sourceKind, 'agent-message');
-  const stored = target.snapshotEvents().find((event) => event.type === 'user/message');
-  assert.deepEqual(stored.data.source, {
-    kind: 'agent-message',
-    form: 'relay',
-    senderSessionId: 'session-env-sender',
-  });
-});
-
-test('修 bug：发信方查不到时降级为 { kind:"user" } 并如实回报 senderDropped（消息仍要送达）', async () => {
-  const target = makeFakeSession({ id: 's-phantom-sender', createdAt: 4 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  // 注意：这里**故意**不把 'session-ghost' 放进 knownSenderIds，模拟"客户端把宿主环境里的
-  // DSH_SESSION_ID 当成当前会话传上来，而那个会话在当前 store 里根本不存在"。
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-phantom-sender',
-    text: '别把来源算到我头上',
-    senderSessionId: 'session-ghost',
-  });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivered, true, '装饰性字段有问题不该把消息本身丢掉');
-  assert.equal(result.value.senderSessionId, null);
-  assert.equal(result.value.senderApplied, false);
-  assert.equal(result.value.sourceKind, 'user');
-  assert.deepEqual(result.value.senderDropped, { requested: 'session-ghost', reason: 'unknown-session' });
-  const stored = target.snapshotEvents().find((event) => event.type === 'user/message');
-  assert.deepEqual(stored.data.source, { kind: 'user' }, '目标端不许出现伪造的 relay 标记');
-});
-
-test('修 bug：senderDropped 只在真的发生降级时出现（不产生"值为 undefined 的键"）', async () => {
-  const target = makeFakeSession({ id: 's-no-drop', createdAt: 4 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-no-drop', text: 'hi' });
-  assert.equal(result.ok, true);
-  assert.equal('senderDropped' in result.value, false);
-  assert.equal(JSON.stringify(result).includes('undefined'), false, '回执必须是 lossless JSON');
+test('trusted RPC caller takes precedence over payload and the tool never borrows a UI identity', async () => {
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller, knownSenderIds: ['ui', 'caller', 'payload'] });
+  const toolkit = makeToolkit(ctx, { selfSessionId: 'ui' });
+  const req = { targetSessionId: 'recipient', text: 'hello' };
+  await toolkit.rpc(ENDPOINTS.send, { ...req, senderSessionId: 'payload' }, { senderSessionId: 'caller' });
+  await toolkit.sendMessage(req);
+  await toolkit.deliver(ctx, req);
+  assert.deepEqual(controller.calls.map(c => c.request.content[0].text),
+    ['caller', 'ui', null].map(id => attributionLine(id) + req.text));
 });
 
 test('toWireError 对任意抛出物都给出 {code,message,details}，且 details 永远可序列化', () => {
@@ -480,7 +325,7 @@ test('toWireError 对任意抛出物都给出 {code,message,details}，且 detai
 
 // ---------------------------------------------------------------- sessions/list
 
-test('0.3 会话清单读取在线和冷缓存投影，旧格式只取标题，不打开冷日志', async () => {
+test('0.4 会话清单读取在线和冷缓存投影，旧格式只取标题，不打开冷日志', async () => {
   const live = makeFakeSession({ id: 'live', cwd: 'A' });
   const records = [live.header, { id: 'cold', cwd: 'B' }, { id: 'old', cwd: 'C' }]
     .map(header => ({ header }));
@@ -517,7 +362,7 @@ test('归档目标可只读查看，发送不会触发 prompt 或恢复代理', 
   const ctx = makeCtx({ sessions: [target], archived: ['archived'], sessionController: controller });
   const toolkit = makeToolkit(ctx);
   assert.equal((await toolkit.readSession({ sessionId: 'archived' })).sessionId, 'archived');
-  for (const delivery of ['auto', 'agents']) {
+  for (const delivery of ['auto', 'prompt']) {
     const result = await toolkit.dispatch(ENDPOINTS.send, { delivery, targetSessionId: 'archived', text: 'test' });
     assert.equal(result.error.code, 'session/archived');
   }
@@ -687,37 +532,14 @@ test('署名：attributionLine 认得出就写 id，认不出就写"未知会话
   assert.equal(attributionLine(''), '[由 未知会话 发送]\n');
 });
 
-test('署名：投递层默认给正文加一行署名，且 senderPrefix:false 时不加', async () => {
-  const target = makeFakeSession({ id: 's-attr', createdAt: 12 });
-  const ctx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target, { driveOnEnqueue: true })], knownSenderIds: ['s-sender-x'] });
-
-  // 默认（署名开）
-  const withPrefix = await makeToolkit(ctx).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-attr',
-    text: '帮我看看这个',
-    senderSessionId: 's-sender-x',
-  });
-  assert.equal(withPrefix.ok, true, JSON.stringify(withPrefix));
-  const first = target.snapshotEvents().filter((event) => event.type === 'user/message').at(-1);
-  assert.match(String(first.data.content?.[0]?.text ?? ''), /^\[由 s-sender-x 发送\]\n/, '署名必须在正文之前');
-  assert.match(String(first.data.content?.[0]?.text ?? ''), /帮我看看这个/);
-
-  // 显式关掉
-  const withoutPrefix = await makeToolkit(ctx).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-attr',
-    text: '不带署名',
-    senderSessionId: 's-sender-x',
-    senderPrefix: false,
-  });
-  assert.equal(withoutPrefix.ok, true);
-  const second = target.snapshotEvents().filter((event) => event.type === 'user/message').at(-1);
-  assert.equal(second.data.content?.[0]?.text, '不带署名', 'senderPrefix:false 时必须原样投递');
-
-  // 认不出发信方时也署名，但写"未知会话"
-  const anonymous = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-attr', text: '我不知道我是谁' });
-  assert.equal(anonymous.ok, true);
-  const third = target.snapshotEvents().filter((event) => event.type === 'user/message').at(-1);
-  assert.match(String(third.data.content?.[0]?.text ?? ''), /^\[由 未知会话 发送\]\n/);
+test('optional attribution prefix only changes the text submitted to the controller', async () => {
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller, knownSenderIds: ['sender'] });
+  const req = { targetSessionId: 'recipient', text: 'hi', senderSessionId: 'sender' };
+  await makeToolkit(ctx).sendMessage(req);
+  await makeToolkit(ctx).sendMessage({ ...req, senderPrefix: false });
+  await makeToolkit(ctx, { senderPrefix: false }).sendMessage(req);
+  assert.deepEqual(controller.calls.map(c => c.request.content[0].text), ['[由 sender 发送]\nhi', 'hi', 'hi']);
 });
 
 test('sessions/list：没有 cwd 但 live 的行要留下（内核只丢冷行）', async () => {
@@ -786,117 +608,143 @@ test('sessions/list 遇到坏记录不会整条通道炸掉', async () => {
 });
 
 // ---------------------------------------------------------------- sessions/send
-
-test('sessions/send：live 目标走 agent.followup，flush 落盘并回读确认 seq', async () => {
-  const target = makeFakeSession({ id: 's-target', createdAt: 10 });
-  const agent = makeFakeAgent(target, { status: 'idle', driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent], knownSenderIds: ['s-sender'] });
-  const toolkit = makeToolkit(ctx, { selfSessionId: 's-self' });
-
-  const result = await toolkit.dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-target',
-    text: '  来自另一个会话  ',
-    senderSessionId: 's-sender',
-    mode: 'queue',
-  });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivered, true);
-  assert.equal(result.value.targetSessionId, 's-target');
-  assert.equal(result.value.mode, 'queue');
-  assert.equal(result.value.live, true);
-  assert.equal(typeof result.value.messageId, 'string');
-  assert.equal(result.value.senderSessionId, 's-sender');
-  assert.equal(result.value.persisted, true, '日志里回读到才能说落盘');
-  assert.equal(typeof result.value.seq, 'number');
-  assert.equal(result.value.persistence, 'session-log');
-
-  assert.equal(agent.calls.length, 1);
-  assert.equal(agent.calls[0].method, 'send', 'queue 模式必须走内核 agent.followup → send');
-  assert.equal(agent.calls[0].target, 'next-turn');
-  assert.equal(agent.calls[0].wakeup, true);
-  assert.equal(agent.inbox.nextTurn.length, 1);
-  const message = agent.calls[0].message;
-  assert.equal(message.id, result.value.messageId);
-  // 文本先 trim，再由投递层加上署名行（署名在正文之前；发信方是 s-sender）
-  assert.deepEqual(message.content, [{ type: 'text', text: '[由 s-sender 发送]\n来自另一个会话' }], 'trim 后加署名');
-  assert.deepEqual(message.source, { kind: 'agent-message', form: 'relay', senderSessionId: 's-sender' });
-  assert.equal(target.flushCount, 1, '必须调 ctx.sessions.flush 落盘');
-
-  const stored = target.snapshotEvents().find((event) => event.type === 'user/message');
-  assert.equal(stored.data.source.kind, 'agent-message');
-  assert.equal(stored.data.source.senderSessionId, 's-sender');
+test('missing or incomplete controller fails closed for both live and cold targets', async () => {
+  const session = makeFakeSession({ id: 'live' });
+  const agent = makeFakeAgent(session);
+  for (const sessionController of [undefined, {}, { prompt: 1 }]) {
+    const ctx = makeCtx({ sessions: [session], agents: [agent], sessionController });
+    for (const delivery of [undefined, 'prompt', 'auto']) {
+      const toolkit = makeToolkit(ctx, { delivery });
+      for (const targetSessionId of ['live', 'cold']) {
+        const result = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId, text: 'hi' });
+        assert.equal(result.ok, false);
+        assert.equal(result.error.code, 'gateway/internal');
+        assert.match(result.error.message, /sessionController\.prompt is unavailable/);
+        assert.equal(toolkit.selfInfo().promptPath, false);
+      }
+    }
+    assert.deepEqual(agent.calls, []);
+    assert.deepEqual(ctx.agents.resumeCalls, []);
+  }
 });
 
-test('sessions/send：认得到落盘层时以落盘层为准（persistence → session-persistence）', async () => {
-  const target = makeFakeSession({ id: 's-persist', createdAt: 10 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  ctx.sessionPersistence = {
-    async load(id) {
-      return { header: target.header, events: target.snapshotEvents().map((event) => structuredClone(event)) };
-    },
-  };
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-persist', text: 'hi' });
-  assert.equal(result.ok, true);
-  assert.equal(result.value.persisted, true);
-  assert.equal(result.value.persistence, 'session-persistence', '能读到盘就用盘上的证据');
+test('removed direct delivery cannot be silently redirected through an RPC override or model tool', async () => {
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller });
+  const request = { targetSessionId: 'recipient', text: 'never send' };
+  for (const delivery of ['agents', ' typo ', null, false, {}]) {
+    const disabled = makeToolkit(ctx, { delivery });
+    assert.equal(disabled.selfInfo().promptPath, false);
+    await assert.rejects(disabled.sendMessage({ ...request, delivery: 'prompt' }), { code: 'bad-request' });
+    await assert.rejects(disabled.deliver(ctx, request), { code: 'bad-request' });
+    await assert.rejects(makeToolkit(ctx).sendMessage({ ...request, delivery }), { code: 'bad-request' });
+  }
+  assert.deepEqual(controller.calls, []);
+  assert.deepEqual(ctx.agents.resumeCalls, []);
 });
 
-test('sessions/send：默认直接投递 = steer（与内核 send_message 同规则），queue 必须显式传', async () => {
-  const target = makeFakeSession({ id: 's-busy', createdAt: 10 });
-  const agent = makeFakeAgent(target, { status: 'running' });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
+test('an accepted prompt survives failure to save or read the receipt', async () => {
+  for (const failed of ['flush', 'snapshotEvents', 'get']) {
+    const session = makeFakeSession({ id: 'accepted' });
+    const controller = makeFakeSessionController();
+    const ctx = makeCtx({ sessions: [session], sessionController: controller });
+    const target = failed === 'snapshotEvents' ? session : ctx.sessions;
+    target[failed] = () => { throw new Error('disk unavailable'); };
+    const result = await deliverToSession(ctx, { targetSessionId: session.id, text: 'hello' });
+    assert.equal(result.delivered, true);
+    assert.equal(result.persisted, false);
+    assert.equal(result.persistence, 'controller-accepted');
+    assert.equal(result.messageId, result.requestId);
+    assert.match(result.flushError, /disk unavailable/);
+    assert.equal(controller.calls.length, 1);
+  }
+});
+
+test('new requests only scan newly appended events, retries can find an earlier receipt', async () => {
+  const session = makeFakeSession({ id: 'target' });
+  session.append('turn/start', {});
+  const seen = [];
+  const read = session.snapshotEvents.bind(session);
+  session.snapshotEvents = offset => { seen.push(offset); return read(offset); };
+  const controller = makeFakeSessionController({ onPrompt({ requestId }) {
+    if (controller.calls.length === 1) {
+      session.append('agent/inbox/spliced', { inserted: [{ id: 'stable', source: { kind: 'user', rpcId: requestId } }] });
+    }
+    return { accepted: true };
+  } });
+  const ctx = makeCtx({ sessionController: controller, sessions: [session], agents: [makeFakeAgent(session)] });
+  const input = { targetSessionId: session.id, text: 'once' };
+  const first = await deliverToSession(ctx, input);
+  const retry = await deliverToSession(ctx, { ...input, requestId: first.requestId });
+  assert.deepEqual(seen, [1, 0]);
+  assert.equal(first.messageId, 'stable');
+  assert.equal(retry.messageId, first.messageId);
+  assert.equal(retry.seq, first.seq);
+  assert.equal(session.log.length, 2);
+});
+
+test('host session receipt excludes inherited history and accepts only this request', async () => {
+  const session = makeFakeSession({ id: 'child' });
+  const msg = id => ({ id, source: { kind: 'user', rpcId: 'unique' } });
+  session.append('user/message', msg('parent'));
+  session.inheritedEventCount = session.seq;
+  const controller = makeFakeSessionController({ onPrompt() {
+    session.append('user/message', { id: 'other', source: { kind: 'user', rpcId: 'different' } });
+    session.append('user/message', msg('own'));
+    return { accepted: true };
+  } });
+  const ctx = makeCtx({ sessions: [session], sessionController: controller });
+  const receipt = await deliverToSession(ctx, { targetSessionId: session.id, requestId: 'unique', text: 'hi' });
+  assert.equal(receipt.messageId, 'own');
+  assert.equal(receipt.messageIdSource, 'session-log');
+  assert.equal(receipt.seq, 2);
+  assert.equal(receipt.persisted, true);
+  assert.equal(session.flushCount, 1);
+});
+
+test('steer is default, queue is explicit, and malformed requests never reach the host', async () => {
+  const controller = makeFakeSessionController();
+  const ctx = makeCtx({ sessionController: controller });
   const toolkit = makeToolkit(ctx);
-
-  const steered = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-busy', text: '插队', mode: 'steer' });
-  assert.equal(steered.ok, true, JSON.stringify(steered));
-  assert.equal(steered.value.mode, 'steer');
-  assert.equal(agent.calls[0].method, 'send');
-  assert.equal(agent.calls[0].target, 'next-step', 'steer 必须走 next-step（内核 steer → send(m,"next-step",true)）');
-  assert.equal(agent.calls[0].wakeup, true);
-  // 目标在忙 → 消息还在 inbox 排队，此刻日志里本来就没有它（内核只在 step 开始时才 append）
-  assert.equal(steered.value.persisted, false);
-  assert.equal(steered.value.queuedInInbox, true);
-  assert.equal(steered.value.persistence, 'queued-inbox');
-  assert.equal(typeof steered.value.seq, 'undefined', '没进日志就不该编一个 seq');
-  assert.equal(target.flushCount, 1, '即使还没进日志也要过一遍 flush 屏障');
-  assert.equal(agent.inbox.nextStep.length, 1);
-
-  // 默认 = 直接投递：目标正在运行时也进 next-step（下一个 step 就领取），绝不排到下一轮。
-  const defaulted = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-busy', text: '默认模式' });
-  assert.equal(defaulted.ok, true, JSON.stringify(defaulted));
-  assert.equal(defaulted.value.mode, 'steer', '默认必须是直接投递（steer），不是排到下一轮');
-  assert.equal(agent.calls.at(-1).target, 'next-step', '默认投递必须进 next-step，目标在下一个 step 就能领取');
-  assert.equal(agent.calls.at(-1).wakeup, true);
-
-  const weird = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-busy', text: '怪模式', mode: 'nonsense' });
-  assert.equal(weird.value.mode, 'steer', '未知 mode 回退 steer 而不是报错');
+  const req = { targetSessionId: 'recipient', text: 'hi' };
+  for (const mode of [undefined, 'steer', 'queue']) {
+    for (const delivery of ['auto', 'prompt']) {
+      const response = await toolkit.sendMessage({ ...req, mode, delivery });
+      assert.equal(response.mode, mode ?? 'steer');
+      assert.equal(controller.calls.at(-1).request.mode, mode ?? 'steer');
+      assert.equal(response.delivery, 'session-controller');
+    }
+  }
+  for (const override of [{ mode: 'skip' }, { mode: 'queue', wake: 'tool' }, { mode: null }, { requestId: ' ' },
+    { requestId: [] }, { requestId: null }, { text: '' }, { text: ' \n\t' }, { text: 42 }, { text: undefined },
+    { targetSessionId: undefined }, { targetSessionId: ' ' }]) {
+    await assert.rejects(toolkit.sendMessage({ ...req, ...override }), { code: 'bad-request' });
+  }
+  assert.equal(controller.calls.length, 6);
 });
 
-test('sessions/send：空闲目标默认 steer 也会被唤醒（与 send_message 的"idle agent starts a new turn"一致）', async () => {
-  const target = makeFakeSession({ id: 's-idle', createdAt: 11 });
-  const agent = makeFakeAgent(target, { status: 'idle', driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-idle', text: '空闲目标' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.mode, 'steer');
-  assert.equal(agent.calls[0].target, 'next-step');
-  assert.equal(agent.calls[0].wakeup, true, 'idle 目标必须被唤醒（内核 steer 带 wakeup=true，会开启新一轮）');
-  assert.equal(result.value.persisted, true, '被唤醒后消息立刻落进日志');
+test('the host restores a cold recipient before confirmation, without a parallel agents.resume', async () => {
+  const session = makeFakeSession({ id: 'saved' });
+  const agent = makeFakeAgent(session, { status: 'running' });
+  const controller = makeFakeSessionController({ onPrompt(req) {
+    assert.deepEqual(Object.keys(req).sort(), ['content', 'mode', 'requestId', 'sessionId']);
+    assert.equal(req.sessionId, session.id);
+    ctx.sessions.register(session.id, session);
+    ctx.agents.register(agent);
+    session.append('agent/inbox/spliced', { inserted: [{ id: 'restored', source: { kind: 'user', rpcId: req.requestId } }] });
+    return { accepted: true };
+  } });
+  const ctx = makeCtx({ sessionController: controller });
+  const result = await makeToolkit(ctx).sendMessage({ targetSessionId: 'saved', text: 'resume', mode: 'queue' });
+  assert.equal(result.live, false);
+  assert.equal(result.liveNow, true);
+  assert.equal(result.resumed, true);
+  assert.equal(result.status, 'running');
+  assert.equal(result.messageId, 'restored');
+  assert.equal(controller.calls.length, 1);
+  assert.deepEqual(ctx.agents.resumeCalls, []);
+  assert.deepEqual(agent.calls, []);
 });
-
-test('sessions/send：显式 mode=queue 才排到目标的下一轮（保留给"另起独立回合"）', async () => {
-  const target = makeFakeSession({ id: 's-queue', createdAt: 12 });
-  const agent = makeFakeAgent(target, { status: 'running' });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-queue', text: '排队', mode: 'queue' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.mode, 'queue');
-  assert.equal(agent.calls[0].target, 'next-turn');
-  assert.equal(agent.calls[0].wakeup, true);
-});
-
-// ---------------------------------------------------------------- wake（工具级唤醒）
 
 /** 假的唤醒登记表：只记录 deliver 传下来的身份，返回可控结果。 */
 function makeFakeWakeRegistry(outcome = { armed: true, fired: true }) {
@@ -914,35 +762,13 @@ test('sessions/send：默认 wake=none，不碰唤醒登记表（不打断目标
   const target = makeFakeSession({ id: 's-wake-none', createdAt: 13 });
   const agent = makeFakeAgent(target, { status: 'running' });
   const wakeRegistry = makeFakeWakeRegistry();
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
+  const ctx = makeCtx({ sessions: [target], agents: [agent], sessionController: makeFakeSessionController() });
   const result = await makeToolkit(ctx, { wakeRegistry }).dispatch(ENDPOINTS.send, { targetSessionId: 's-wake-none', text: 'hi' });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.value.wake, 'none');
   assert.equal(result.value.wakeArmed, false);
   assert.equal(result.value.wakeFired, false);
   assert.deepEqual(wakeRegistry.calls, [], 'wake=none 时绝不许登记打断');
-});
-
-test('sessions/send：wake=tool 在 agents 路径按 messageId 登记，回执带 wake/wakeArmed/wakeFired', async () => {
-  const target = makeFakeSession({ id: 's-wake-agents', createdAt: 14 });
-  const agent = makeFakeAgent(target, { status: 'running' });
-  const wakeRegistry = makeFakeWakeRegistry({ armed: true, fired: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent], knownSenderIds: ['s-sender'] });
-  const result = await makeToolkit(ctx, { wakeRegistry }).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-wake-agents',
-    text: '急件',
-    senderSessionId: 's-sender',
-    wake: 'tool',
-  });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivery, 'agents');
-  assert.equal(result.value.wake, 'tool');
-  assert.equal(result.value.wakeArmed, true);
-  assert.equal(result.value.wakeFired, true);
-  assert.equal(wakeRegistry.calls.length, 1);
-  assert.equal(wakeRegistry.calls[0].targetSessionId, 's-wake-agents');
-  assert.equal(wakeRegistry.calls[0].messageId, result.value.messageId, '自研路径按消息 id 认消息');
-  assert.equal(wakeRegistry.calls[0].senderSessionId, 's-sender');
 });
 
 test('sessions/send：wake=tool 在 prompt 路径按 requestId 登记（内核 source.rpcId 是同一把钥匙）', async () => {
@@ -971,7 +797,7 @@ test('sessions/send：未知 wake 值回退 none（不打断），登记表不�
   const target = makeFakeSession({ id: 's-wake-weird', createdAt: 16 });
   const agent = makeFakeAgent(target, { status: 'running' });
   const wakeRegistry = makeFakeWakeRegistry();
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
+  const ctx = makeCtx({ sessions: [target], agents: [agent], sessionController: makeFakeSessionController() });
   const result = await makeToolkit(ctx, { wakeRegistry }).dispatch(ENDPOINTS.send, {
     targetSessionId: 's-wake-weird',
     text: 'hi',
@@ -992,7 +818,7 @@ test('sessions/send：登记表坏掉（request 抛错）不能推翻已接受�
       throw new Error('registry exploded');
     },
   };
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
+  const ctx = makeCtx({ sessions: [target], agents: [agent], sessionController: makeFakeSessionController() });
   const result = await makeToolkit(ctx, { wakeRegistry }).dispatch(ENDPOINTS.send, {
     targetSessionId: 's-wake-broken',
     text: 'hi',
@@ -1003,202 +829,7 @@ test('sessions/send：登记表坏掉（request 抛错）不能推翻已接受�
   assert.equal(result.value.wakeArmed, false);
   assert.equal(wakeRegistry.calls, 1);
 });
-
-test('sessions/send：冷会话走 ctx.agents.resume 唤醒后投递（R3：带 agentOptions 与 setup）', async () => {
-  const cold = makeFakeSession({ id: 's-cold', createdAt: 20 });
-  const mounted = [];
-  // R3：冷会话的 preset 只能从 observation 投影里读（内核 presetForObservation 同源）
-  const presets = { 's-cold': 'preset-cold' };
-  const presetRegistry = {
-    resolved: [],
-    async resolve(id) {
-      presetRegistry.resolved.push(id);
-      return { id: id ?? 'preset-default' };
-    },
-    async mount(agentCtx, id) {
-      mounted.push({ agentCtx, id });
-      return { id };
-    },
-  };
-  const ctx = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: cold.header, live: false, persisted: true }],
-    presets,
-    agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'low' }) },
-    agentPresets: presetRegistry,
-  });
-  const revived = makeFakeAgent(cold, { status: 'idle', driveOnEnqueue: true });
-  ctx.agents.nextResume = revived;
-
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-cold', text: '唤醒你' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivered, true);
-  assert.equal(ctx.agents.resumeCalls.length, 1, '冷会话必须用 resume 唤醒');
-  const resumeArgs = ctx.agents.resumeCalls[0];
-  assert.equal(resumeArgs.resumeSessionId, 's-cold');
-  assert.deepEqual(resumeArgs.agentOptions, { provider: 'deepseek', model: 'deepseek-flash' },
-    'R3：agentOptions 必须带部署默认 provider/model（内核 types/agent.js:450）');
-  assert.equal(typeof resumeArgs.setup, 'function', 'R3：setup 必须存在，否则冷会话丢 agent preset');
-  // setup 的真实调用形状由内核固定：dsh-agent-loop/lib/index.js:1888 setup(prepared.agent.ctx, prepared.agent)
-  const agentCtx = { name: 'fake-agent-ctx' };
-  await resumeArgs.setup(agentCtx, revived);
-  assert.deepEqual(mounted, [{ agentCtx, id: 'preset-cold' }], 'setup 必须挂上该会话自己的 preset');
-  assert.deepEqual(presetRegistry.resolved, ['preset-cold']);
-
-  assert.equal(revived.calls[0].method, 'send');
-  assert.equal(revived.calls[0].target, 'next-step', '冷会话恢复后同样走直接投递（默认 steer）');
-  assert.equal(result.value.persisted, true);
-  assert.equal(result.value.live, false, '投递前目标是冷的（客户端据此提示"已唤醒"，见 client/index.jsx:883）');
-  assert.equal(result.value.resumed, true, 'resumed 才说明是本插件亲手唤醒的');
-  assert.equal(cold.flushCount, 1);
-});
-
-test('agents 冷启动沿用投影的下一次模型选择，仅在未选择时使用默认推理等级', async () => {
-  const defaults = { provider: 'default', model: 'model-d', reasoningEffort: 'low' };
-  const lastUsed = { provider: 'prior', model: 'model-a' };
-  const pending = { provider: 'pending', model: 'model-b', reasoningEffort: 'max' };
-  for (const [selection, override, expected] of [
-    [{ lastUsed, next: pending }, undefined, pending],
-    [{ lastUsed, next: lastUsed }, undefined, lastUsed],
-    [{ lastUsed: null, next: null }, undefined, defaults],
-    [{ lastUsed, next: pending }, lastUsed, lastUsed],
-  ]) {
-    const cold = makeFakeSession({ id: 's-route', createdAt: 20 });
-    const ctx = makeCtx({ agentDefaultModel: { currentSelection: () => defaults } });
-    let observed = 0;
-    ctx.sessionQuery.observeSession = async () => {
-      observed++;
-      return { header: cold.header, projections: { values: { modelSelection: selection } } };
-    };
-    ctx.agents.nextResume = makeFakeAgent(cold, { driveOnEnqueue: true });
-    await deliverToSession(ctx, { targetSessionId: cold.id, text: 'hi' }, { agentOptions: override });
-    assert.equal(observed, 1);
-    assert.deepEqual(ctx.agents.resumeCalls[0].agentOptions, expected);
-  }
-});
-
-test('R3：preset 解析不出来时 setup 退到默认 preset，而不是不传 setup', async () => {
-  const cold = makeFakeSession({ id: 's-cold-nopreset', createdAt: 20 });
-  const mounted = [];
-  const ctx = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: cold.header, live: false, persisted: true }],
-    agentPresets: {
-      async resolve(id) {
-        return { id: id ?? 'preset-default' };
-      },
-      async mount(_agentCtx, id) {
-        mounted.push(id);
-      },
-    },
-  });
-  ctx.agents.nextResume = makeFakeAgent(cold, { driveOnEnqueue: true });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-cold-nopreset', text: 'hi' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  await ctx.agents.resumeCalls[0].setup({}, undefined);
-  assert.deepEqual(mounted, ['preset-default']);
-});
-
-test('R3：没有 agentDefaultModel / agentPresets 服务时，resume 仍要能跑（不传不该传的）', async () => {
-  const cold = makeFakeSession({ id: 's-cold-bare', createdAt: 20 });
-  const ctx = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: cold.header, live: false, persisted: true }],
-  });
-  ctx.agents.nextResume = makeFakeAgent(cold, { driveOnEnqueue: true });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-cold-bare', text: 'hi' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  const args = ctx.agents.resumeCalls[0];
-  assert.deepEqual(Object.keys(args), ['resumeSessionId'], '没有可用线索就不伪造 agentOptions/setup');
-  assert.equal(cold.flushCount, 1);
-});
-
-test('sessions/send：目标不存在 → ok:false + session/not-found，且绝不 resume 一个不存在的 id', async () => {
-  const ctx = makeCtx({ sessions: [], agents: [], records: [] });
-  ctx.agents.nextResume = makeFakeAgent(makeFakeSession({ id: 's-ghost', createdAt: 1 }));
-  const toolkit = makeToolkit(ctx);
-
-  const result = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-ghost', text: 'hi' });
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'session/not-found');
-  assert.match(result.error.message, /s-ghost/);
-  assert.deepEqual(ctx.agents.resumeCalls, [], '不存在的会话不许 resume（会凭空造会话）');
-});
-
-test('sessions/send：空文本 / 缺 targetSessionId → bad-request；resume 失败如实上报', async () => {
-  const target = makeFakeSession({ id: 's-t', createdAt: 1 });
-  const ctx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target)] });
-  const toolkit = makeToolkit(ctx);
-
-  for (const payload of [
-    { targetSessionId: 's-t', text: '' },
-    { targetSessionId: 's-t', text: '   \n\t ' },
-    { targetSessionId: 's-t' },
-    { targetSessionId: 's-t', text: 42 },
-    { targetSessionId: '   ', text: 'hi' },
-    { text: 'hi' },
-  ]) {
-    const result = await toolkit.dispatch(ENDPOINTS.send, payload);
-    assert.equal(result.ok, false, `payload ${JSON.stringify(payload)} 应当被拒`);
-    assert.equal(result.error.code, 'bad-request');
-  }
-
-  const coldCtx = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: makeFakeSession({ id: 's-locked', createdAt: 1 }).header, live: false, persisted: true }],
-  });
-  coldCtx.agents.resume = async () => {
-    throw new Error('session is owned by another process');
-  };
-  const failed = await makeToolkit(coldCtx).dispatch(ENDPOINTS.send, { targetSessionId: 's-locked', text: 'hi' });
-  assert.equal(failed.ok, false);
-  assert.equal(failed.error.code, 'gateway/internal');
-  assert.match(failed.error.message, /another process/);
-});
-
-test('sessions/send：flush 失败时如实报 gateway/internal，不假装成功', async () => {
-  const target = makeFakeSession({ id: 's-fail-flush', createdAt: 1 });
-  const ctx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target)] });
-  const toolkit = makeToolkit(ctx, {
-    flush: async () => {
-      throw new Error('disk full');
-    },
-  });
-  const result = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-fail-flush', text: 'hi' });
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'gateway/internal');
-  assert.match(result.error.message, /disk full/);
-});
-
-test('sessions/send：没有 agent 服务时给结构化错误而不是崩', async () => {
-  const ctx = { sessions: { get: () => undefined, list: () => [] }, get: () => undefined };
-  const seen = [];
-  const result = await makeToolkit(ctx, {
-    logger: { info() {}, warn: (...args) => seen.push(args), error: (...args) => seen.push(args) },
-  }).dispatch(ENDPOINTS.send, { targetSessionId: 's-x', text: 'hi' });
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'gateway/internal');
-  assert.equal(seen.length, 1, '降级路径要留一条日志，但不能用 console 噪声污染测试输出');
-});
-
-test('deliverToSession 的薄 API 直接可用（Lead e2e 走这条路）', async () => {
-  const target = makeFakeSession({ id: 's-direct', createdAt: 3 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent] });
-  const value = await deliverToSession(ctx, { targetSessionId: 's-direct', text: '直接调用', senderSessionId: 's-x' });
-  assert.equal(value.delivered, true);
-  assert.equal(value.persisted, true);
-  assert.equal(agent.calls[0].method, 'send');
-  assert.equal(agent.calls[0].target, 'next-step', '薄 API 的默认投递同样是直接投递（steer）');
-});
-
-// ---------------------------------------------------------------- R2：所有权策略 + 内核 RPC 路径
-
-test('0.3 已写入 inbox 的消息按 rpcId 取真实 ID，仅在宿主确认保存后标记持久化', async () => {
+test('0.4 已写入 inbox 的消息按 rpcId 取真实 ID，仅在宿主确认保存后标记持久化', async () => {
   for (const autoFlush of [true, false]) {
     const target = makeFakeSession({ id: 'inbox-target', createdAt: 1 });
     const sessionController = makeFakeSessionController({
@@ -1226,7 +857,7 @@ test('未确认接受的请求不重发，也不触发工具唤醒', async () =>
   assert.equal(sessionController.calls.length, 1);
 });
 
-test('R2：有 sessionController 时首选 sessionController.prompt（不碰 agents 的 inbox）', async () => {
+test('唯一发信入口为 sessionController.prompt（不碰 agents 的 inbox）', async () => {
   const target = makeFakeSession({ id: 's-live', createdAt: 30 });
   const agent = makeFakeAgent(target, { status: 'running' });
   const controller = makeFakeSessionController({
@@ -1266,7 +897,7 @@ test('R2：有 sessionController 时首选 sessionController.prompt（不碰 age
   assert.equal(typeof signal?.throwIfAborted, 'function', '内核 prompt 第一行就是 signal.throwIfAborted()');
   assert.equal(signal.aborted, false);
 
-  // 关键：自研路径完全没被碰过（不是"投了两遍"）
+  // 投递只能由控制器执行一次。
   assert.deepEqual(agent.calls, []);
   assert.equal(agent.inbox.nextStep.length, 0);
   assert.deepEqual(ctx.agents.resumeCalls, []);
@@ -1278,26 +909,7 @@ test('R2：有 sessionController 时首选 sessionController.prompt（不碰 age
   assert.equal(typeof result.value.messageId, 'string');
 });
 
-test('R2：冷目标走 prompt 时由内核自己 resume（插件不自己调 agents.resume）', async () => {
-  const cold = makeFakeSession({ id: 's-cold-ctl', createdAt: 31 });
-  const controller = makeFakeSessionController();
-  const ctx = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: cold.header, live: false, persisted: true }],
-    sessionController: controller,
-  });
-  ctx.agents.nextResume = makeFakeAgent(cold, { driveOnEnqueue: true });
-
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-cold-ctl', text: 'hi' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.live, false, '投递前是冷的');
-  assert.equal(result.value.resumed, true);
-  assert.deepEqual(ctx.agents.resumeCalls, [], '内核 prompt → resolveAgent 自己负责 resume');
-  assert.equal(controller.calls[0].request.sessionId, 's-cold-ctl');
-});
-
-test('R2：内核三态错误码（agent-busy / writer-held / not-found）逐字透传，且不回退自研路径', async () => {
+test('内核三态错误码（agent-busy / writer-held / not-found）逐字透传，且不回退自研路径', async () => {
   for (const [code, assertion] of [
     ['session/agent-busy', (result) => {
       assert.equal(result.error.code, 'session/agent-busy');
@@ -1312,7 +924,7 @@ test('R2：内核三态错误码（agent-busy / writer-held / not-found）逐字
     }],
   ]) {
     const target = makeFakeSession({ id: 's-owned', createdAt: 32 });
-    const agent = makeFakeAgent(target, { driveOnEnqueue: true });
+    const agent = makeFakeAgent(target);
     const ctx = makeCtx({
       sessions: [target],
       agents: [agent],
@@ -1321,13 +933,13 @@ test('R2：内核三态错误码（agent-busy / writer-held / not-found）逐字
     const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-owned', text: 'hi' });
     assert.equal(result.ok, false, `${code} 必须失败`);
     assertion(result);
-    // 关键：语义拒绝绝不许"绕过去再投一次"——那正是审计 R2 要防的
+    // 拒绝后不能直接操作代理。
     assert.deepEqual(agent.calls, [], `${code} 之后不许再走自研路径投递`);
     assert.equal(target.flushCount, 0);
   }
 });
 
-test('R2：prompt 抛 AbortError → cancelled（不是 gateway/internal）', async () => {
+test('prompt 抛 AbortError → cancelled（不是 gateway/internal）', async () => {
   const controller = makeFakeSessionController({
     onPrompt() {
       const error = new Error('The operation was aborted');
@@ -1342,7 +954,7 @@ test('R2：prompt 抛 AbortError → cancelled（不是 gateway/internal）', as
   assert.equal(result.error.code, 'cancelled');
 });
 
-test('R2：requestId 幂等键 —— 调用方给了就照用，没给就每次现生成', async () => {
+test('requestId 幂等键 —— 调用方给了就照用，没给就每次现生成', async () => {
   const target = makeFakeSession({ id: 's-idem', createdAt: 34 });
   const controller = makeFakeSessionController();
   const ctx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target)], sessionController: controller });
@@ -1359,109 +971,6 @@ test('R2：requestId 幂等键 —— 调用方给了就照用，没给就每次
   assert.equal(new Set(ids).size, 3);
 });
 
-test('投递策略：delivery:"agents" 强制自研路径；"prompt" 缺少 sessionController 时报结构化错误', async () => {
-  const target = makeFakeSession({ id: 's-strategy', createdAt: 35 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const controller = makeFakeSessionController();
-  const ctx = makeCtx({ sessions: [target], agents: [agent], sessionController: controller, knownSenderIds: ['s-x', 's-sender'] });
-  const toolkit = makeToolkit(ctx, { delivery: 'agents' });
-
-  const forced = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-strategy', text: 'relay 语义', senderSessionId: 's-x' });
-  assert.equal(forced.ok, true, JSON.stringify(forced));
-  assert.equal(forced.value.delivery, 'agents');
-  assert.equal(forced.value.sourceKind, 'agent-message');
-  assert.deepEqual(controller.calls, [], 'agents 策略下不该碰 sessionController');
-  assert.equal(agent.calls[0].target, 'next-step', 'agents 路径的默认投递也是 steer');
-
-  const noController = await makeToolkit(makeCtx({ sessions: [target], agents: [agent] }), { delivery: 'prompt' })
-    .dispatch(ENDPOINTS.send, { targetSessionId: 's-strategy', text: 'hi' });
-  assert.equal(noController.ok, false);
-  assert.equal(noController.error.code, 'gateway/internal');
-  assert.match(noController.error.message, /sessionController is unavailable/);
-
-  // payload 里的 delivery 也能覆写（契约外的附加字段，默认 auto）
-  const viaPayload = await makeToolkit(ctx).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-strategy', text: 'payload 覆写', delivery: 'agents',
-  });
-  assert.equal(viaPayload.value.delivery, 'agents');
-
-  const auto = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-strategy', text: '默认 auto' });
-  assert.equal(auto.value.delivery, 'session-controller', 'auto 在 sessionController 可用时走内核路径');
-});
-
-test('投递策略：sessionController 存在但没有 prompt 方法 → 自动降级自研路径', async () => {
-  const target = makeFakeSession({ id: 's-noprompt', createdAt: 36 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent], sessionController: { notPrompt: true } });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, { targetSessionId: 's-noprompt', text: 'hi' });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.delivery, 'agents');
-  assert.equal(agent.calls.length, 1);
-});
-
-test('R2：自研路径对 subagent/teammate 会话必须拒收（session/agent-busy），不打断它的续聊', async () => {
-  // ① live 的 subagent 子会话（header.origin === 'subagent'）——内核判定第一分支
-  const child = makeFakeSession({ id: 's-child', createdAt: 40, origin: 'subagent', parentSession: 's-parent' });
-  const childAgent = makeFakeAgent(child, { status: 'running' });
-  const ctxLive = makeCtx({ sessions: [child], agents: [childAgent] });
-  const liveResult = await makeToolkit(ctxLive).dispatch(ENDPOINTS.send, { targetSessionId: 's-child', text: 'hi' });
-  assert.equal(liveResult.ok, false);
-  assert.equal(liveResult.error.code, 'session/agent-busy');
-  assert.equal(liveResult.error.details.reason, 'use subagent delivery for this child session');
-  assert.deepEqual(childAgent.calls, [], '被拒的会话不许收到任何 inbox 消息');
-
-  // ② live 子会话没有 origin 标记，但仍由活父 agent 拥有（agents.isOwnedBy 为真）
-  const owned = makeFakeSession({ id: 's-owned-child', createdAt: 41, parentSession: 's-owner' });
-  const parent = makeFakeSession({ id: 's-owner', createdAt: 1 });
-  const ownedAgent = makeFakeAgent(owned);
-  const parentAgent = makeFakeAgent(parent);
-  const ctxOwned = makeCtx({
-    sessions: [owned, parent],
-    agents: [ownedAgent, parentAgent],
-    ownedBy: [['s-owned-child', 's-owner']],
-  });
-  const ownedResult = await makeToolkit(ctxOwned).dispatch(ENDPOINTS.send, { targetSessionId: 's-owned-child', text: 'hi' });
-  assert.equal(ownedResult.ok, false);
-  assert.equal(ownedResult.error.code, 'session/agent-busy');
-  assert.deepEqual(ownedAgent.calls, []);
-
-  // ③ 同一个 header，但父 agent 不 live（内核判定返回 false）→ 允许投递
-  const ctxOrphan = makeCtx({ sessions: [owned], agents: [ownedAgent] });
-  const orphanResult = await makeToolkit(ctxOrphan).dispatch(ENDPOINTS.send, { targetSessionId: 's-owned-child', text: 'hi' });
-  assert.equal(orphanResult.ok, true, '父不 live 时 isOwnedBy 判定为假（照抄内核语义）');
-
-  // ④ 冷 subagent 会话：连 resume 都不许发生
-  const coldChild = makeFakeSession({ id: 's-cold-child', createdAt: 42, origin: 'subagent', parentSession: 's-parent' });
-  const ctxCold = makeCtx({
-    sessions: [],
-    agents: [],
-    records: [{ header: coldChild.header, live: false, persisted: true }],
-  });
-  ctxCold.agents.nextResume = makeFakeAgent(coldChild, { driveOnEnqueue: true });
-  const coldResult = await makeToolkit(ctxCold).dispatch(ENDPOINTS.send, { targetSessionId: 's-cold-child', text: 'hi' });
-  assert.equal(coldResult.ok, false);
-  assert.equal(coldResult.error.code, 'session/agent-busy');
-  assert.deepEqual(ctxCold.agents.resumeCalls, [], '不许把 subagent 会话当普通根会话 resume（会撞 id 注册、打断续聊）');
-});
-
-test('R2 判据本身：hasSessionSubagentOwner 逐字对齐内核（types/agent.js:106-114）', () => {
-  const parent = makeFakeSession({ id: 'p' });
-  const child = makeFakeSession({ id: 'c', parentSession: 'p' });
-  const parentAgent = makeFakeAgent(parent);
-  const childAgent = makeFakeAgent(child);
-  const ctx = makeCtx({ sessions: [parent, child], agents: [parentAgent, childAgent], ownedBy: [['c', 'p']] });
-
-  assert.equal(hasSessionSubagentOwner(ctx, { header: { origin: 'subagent' } }, undefined), true);
-  assert.equal(hasSessionSubagentOwner(ctx, { header: child.header }, childAgent), true, 'live 且被父拥有 → 拒');
-  assert.equal(hasSessionSubagentOwner(ctx, { header: child.header }, undefined), false, '冷会话第三参为 undefined → 内核返回 false');
-  assert.equal(hasSessionSubagentOwner(ctx, { header: { parentSession: 'p' } }, childAgent), true);
-  assert.equal(hasSessionSubagentOwner(ctx, { header: { id: 'x' } }, childAgent), false);
-  assert.equal(hasSessionSubagentOwner(ctx, undefined, childAgent), false, '没有 header 也不能炸');
-  assert.equal(hasSessionSubagentOwner({}, { header: child.header }, childAgent), false, '没有 agents 服务也不能炸');
-});
-
-// ---------------------------------------------------------------- self/info
-
 test('self/info：会话 id / profile / 版本号 / 生效投递策略', async () => {
   const web = await makeToolkit(makeCtx({})).dispatch(ENDPOINTS.self, {});
   assert.equal(web.ok, true);
@@ -1469,8 +978,8 @@ test('self/info：会话 id / profile / 版本号 / 生效投递策略', async (
   assert.equal(web.value.sessionId, null);
   assert.equal(web.value.profile, 'web');
   assert.match(web.value.pluginVersion, /^\d+\.\d+\.\d+/);
-  assert.equal(web.value.delivery, 'auto', '默认策略是 auto（prompt 优先）');
-  assert.equal(web.value.promptPath, false, '这个 stub ctx 没有 sessionController → 走的不是 prompt 路径');
+  assert.equal(web.value.delivery, 'prompt');
+  assert.equal(web.value.promptPath, false);
 
   const desktopCtx = makeCtx({ desktop: true });
   const desktop = await makeToolkit(desktopCtx, { selfSessionId: 's-me' }).dispatch(ENDPOINTS.self, {});
@@ -1478,65 +987,20 @@ test('self/info：会话 id / profile / 版本号 / 生效投递策略', async (
   assert.equal(desktop.value.sessionId, 's-me');
 });
 
-test('self/info 的 delivery / promptPath：判据与 deliver.js 的选路条件逐字一致', async () => {
-  const target = makeFakeSession({ id: 's-info', createdAt: 50 });
-  const bare = () => makeCtx({ sessions: [target], agents: [makeFakeAgent(target)] });
-  const withController = () => makeCtx({
-    sessions: [target], agents: [makeFakeAgent(target)], sessionController: makeFakeSessionController(),
-  });
-  const info = (ctx, options) => makeToolkit(ctx, options).dispatch(ENDPOINTS.self, {}).then((result) => result.value);
-
-  // ① 有 sessionController（带 prompt）→ promptPath true
-  const capable = await info(withController(), {});
-  assert.equal(capable.delivery, 'auto');
-  assert.equal(capable.promptPath, true);
-
-  // ② 服务在但没 prompt 方法 → false
-  const crippled = await info(makeCtx({
-    sessions: [target], agents: [makeFakeAgent(target)], sessionController: { notPrompt: true },
-  }), {});
-  assert.equal(crippled.promptPath, false);
-
-  // ③ delivery:'agents' 永远是 false（哪怕内核路径可用）
-  const forcedAgents = await info(withController(), { delivery: 'agents' });
-  assert.equal(forcedAgents.delivery, 'agents');
-  assert.equal(forcedAgents.promptPath, false);
-
-  // ④ delivery:'prompt' 但服务缺席 → 仍然 false（那次投递会报 gateway/internal）
-  const forcedPrompt = await info(bare(), { delivery: 'prompt' });
-  assert.equal(forcedPrompt.delivery, 'prompt');
-  assert.equal(forcedPrompt.promptPath, false);
-
-  // ⑤ 未知策略回退 auto
-  assert.equal((await info(bare(), { delivery: 'nonsense' })).delivery, 'auto');
-
-  // ⑥ 服务是**运行时**解析的：apply 之后才 provide 的 sessionController 也必须被认出来（不能缓存）
-  const lateCtx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target)] });
-  const lateToolkit = makeToolkit(lateCtx);
-  assert.equal((await lateToolkit.dispatch(ENDPOINTS.self, {})).value.promptPath, false);
-  lateCtx.sessionController = makeFakeSessionController(); // cordis 里相当于稍后才 provide 的服务
-  assert.equal((await lateToolkit.dispatch(ENDPOINTS.self, {})).value.promptPath, true, 'promptPath 必须按调用时刻解析');
-
-  // ⑦ self/info 回的是 host 生效值；payload 里的 delivery 只覆写单次调用
-  const controller = makeFakeSessionController();
-  const ctx = makeCtx({ sessions: [target], agents: [makeFakeAgent(target)], sessionController: controller });
+test('self/info rechecks the controller as host services load and unload', async () => {
+  const ctx = makeCtx({});
   const toolkit = makeToolkit(ctx);
-  const forced = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-info', text: 'hi', delivery: 'agents' });
-  assert.equal(forced.value.delivery, 'agents', '回执里的 delivery 是本次真实路径');
-  const afterOverride = await toolkit.dispatch(ENDPOINTS.self, {});
-  assert.equal(afterOverride.value.delivery, 'auto', 'payload 覆写不改 self/info 的 host 生效值');
-  assert.equal(afterOverride.value.promptPath, true);
-
-  // ⑧ 回执的 delivery 字段与 promptPath 的语义必须能对上：promptPath=true 时 auto 就必须走内核路径
-  const auto = await toolkit.dispatch(ENDPOINTS.send, { targetSessionId: 's-info', text: 'hi' });
-  assert.equal(auto.value.delivery, 'session-controller');
-  assert.equal(controller.calls.at(-1).request.sessionId, 's-info');
+  assert.equal(toolkit.selfInfo().promptPath, false);
+  ctx.sessionController = makeFakeSessionController();
+  assert.equal(toolkit.selfInfo().promptPath, true);
+  delete ctx.sessionController;
+  assert.equal(toolkit.selfInfo().promptPath, false);
 });
 
 test('环境解耦：profile 判定优先级 ctx > env，env 缺失时默认 web', () => {
-  // ctx 有 desktopProfiles → 无论 env 说什么都是 desktop
+  // 宿主的显式 profile 优先于环境变量。
   assert.equal(detectProfile(makeCtx({ desktop: true }), { DSH_PROFILE: 'web' }), 'desktop');
-  // ctx 没线索（web profile 的 ctx 也没有 desktopProfiles）→ 才读 env
+  assert.equal(detectProfile({ profileContext: { name: 'web' } }, { DSH_PROFILE: 'desktop' }), 'web');
   assert.equal(detectProfile(makeCtx({}), { DSH_PROFILE: 'desktop' }), 'desktop');
   assert.equal(detectProfile(makeCtx({}), { DSH_PROFILE: 'web' }), 'web');
   assert.equal(detectProfile(makeCtx({}), {}), 'web');
@@ -1579,8 +1043,9 @@ test('未知 endpoint → ok:false bad-request（不是 500，也不是静默成
 
 test('wire 信封：request → server-response{ok:true,value}，字段与契约逐字一致', async () => {
   const target = makeFakeSession({ id: 's-wire', createdAt: 11 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
+  const agent = makeFakeAgent(target);
   const ctx = makeCtx({
+    sessionController: makeFakeSessionController(),
     sessions: [target],
     agents: [agent],
     listMetadata: { 's-wire': { blank: false, lastPromptAt: null } },
@@ -1617,9 +1082,8 @@ test('wire 信封：request → server-response{ok:true,value}，字段与契约
   const direct = await toolkit.rpcHandler(ENDPOINTS.self, {}, undefined);
   assert.equal(direct.ok, true);
   assert.equal(direct.value.sessionId, 's-me');
-  // 新增的两个自述字段也要能过 wire（客户端/验证者据此判断这条链走的哪条路）
-  assert.equal(direct.value.delivery, 'auto');
-  assert.equal(direct.value.promptPath, false, '这个 ctx 没有 sessionController');
+  assert.equal(direct.value.delivery, 'prompt');
+  assert.equal(direct.value.promptPath, true);
 });
 
 test('wire 层：404 / 415 / 400 / rpcId 不匹配，绝不 500', async () => {
@@ -1708,7 +1172,7 @@ test('wire 层：endpoint 内部真实抛错（不是 handler 抛）也必须转
   assert.equal(body.result.error.code, 'gateway/internal');
 });
 
-test('0.3 WebServer requires a live owner Peer, including when the legacy checker still exists', async () => {
+test('0.4 WebServer requires a live owner Peer, including when the legacy checker still exists', async () => {
   for (const connection of [{}, { requestRejection: () => undefined }]) {
     let route;
     let calls = 0;
@@ -1719,7 +1183,7 @@ test('0.3 WebServer requires a live owner Peer, including when the legacy checke
     assert.equal(route.auth, 'required');
     const signal = new AbortController().signal;
     const body = { type: 'client-request', method: ENDPOINTS.self, rpcId: 'owner-test', payload: {} };
-    for (const peer of [{}, { principal: { kind: 'guest' }, signal },
+    for (const peer of [undefined, {}, { principal: { kind: 'guest' }, signal },
       { principal: { kind: 'owner' }, signal: AbortSignal.abort() }]) {
       assert.equal((await bridgeRoundTrip(route, body, peer)).status, 403);
     }
@@ -1731,95 +1195,16 @@ test('0.3 WebServer requires a live owner Peer, including when the legacy checke
   }
 });
 
-test('0.2 认证：requestRejection 可用才放行，缺能力时一律 403', async () => {
-  const toolkit = makeToolkit(makeCtx({}));
-  const seen = [];
-  const registered = (route) => {
-    seen.push(route);
-    return () => {};
-  };
-  const { mountSessionTelecomWebRoute } = await import('../lib/web-rpc.js');
-
-  mountSessionTelecomWebRoute({
-    webServer: { register: registered },
-    connection: {
-      requestRejection(req) {
-        return req.headers['x-deny'] === '1' ? 403 : undefined;
-      },
-    },
-  }, { handler: toolkit.rpcHandler, log: console, toError: toWireError });
-  assert.equal(seen.length, 1);
-  assert.equal(seen[0].kind, 'prefix');
-  assert.equal(seen[0].path, CHANNEL);
-
-  const denied = await respondOf(seen[0], { headers: { 'x-deny': '1' } });
-  assert.equal(denied, 403);
-  const allowed = await respondOf(seen[0], { headers: {} });
-  // 放行后 bridge 把空体交给 fetchHandler，`{}` 不是合法 JSON → 400；重点是没被 403 挡住。
-  assert.equal(allowed, 400, 'requestRejection 放行后进入通道（空体 JSON 解析失败 → 400）');
-
-  // 宿主没有认证能力：不再看 Host/Origin，任何请求都直接 403（fail-closed）。
-  const bare = { webServer: { register: registered } };
-  mountSessionTelecomWebRoute(bare, { handler: toolkit.rpcHandler });
-  assert.equal(seen.length, 2);
-  for (const headers of [
-    { host: '127.0.0.1:19387', origin: 'http://127.0.0.1:19387' },
-    { host: '127.0.0.1:19387' },
-    { host: 'evil.example.com' },
-  ]) {
-    const status = await respondOf(seen[1], { headers });
-    assert.equal(status, 403, `无 requestRejection 时必须拒绝：${JSON.stringify(headers)}`);
-  }
-});
-
-/** 造一个最小 node:http res 替身，跑一次 route.handler，返回写下的状态码。 */
-async function respondOf(route, { headers }) {
-  let status;
-  const res = {
-    writableEnded: false,
-    writeHead(code) {
-      status = code;
-      return res;
-    },
-    write() {
-      return true;
-    },
-    end() {
-      res.writableEnded = true;
-    },
-    on() {
-      return res;
-    },
-    off() {
-      return res;
-    },
-    once() {
-      return res;
-    },
-  };
-  // 放行的分支会走 bridge：给它一个空的可迭代 body，bridge 内部会读成空体并交给 fetchHandler
-  const req = {
-    method: 'POST',
-    url: `${CHANNEL}/${ENDPOINTS.self}`,
-    headers: { 'content-type': 'application/json', ...headers },
-    async *[Symbol.asyncIterator]() {},
-    destroy() {},
-  };
-  await route.handler(req, res);
-  return status;
-}
-
-// ---------------------------------------------------------------- apply / 挂载
-
 test('apply：把通道挂到 webServer（prefix 路由）并在 ctx.effect 里清理', async () => {
   const target = makeFakeSession({ id: 's-apply', createdAt: 1 });
-  const agent = makeFakeAgent(target, { status: 'idle', driveOnEnqueue: true });
+  const agent = makeFakeAgent(target, { status: 'idle' });
   const routes = [];
   let disposed = 0;
+  const controller = makeFakeSessionController();
   const ctx = makeCtx({
     sessions: [target],
     agents: [agent],
-    connection: { requestRejection: () => undefined },
+    sessionController: controller,
     webServer: {
       register(route) {
         routes.push(route);
@@ -1842,14 +1227,15 @@ test('apply：把通道挂到 webServer（prefix 路由）并在 ctx.effect 里�
     rpcId: 'rpc-mount',
     method: ENDPOINTS.send,
     payload: { targetSessionId: 's-apply', text: '经路由投递' },
-  });
+  }, { principal: { kind: 'owner' }, signal: new AbortController().signal });
   assert.equal(res.status, 200);
   const body = JSON.parse(res.body);
   assert.equal(body.rpcId, 'rpc-mount');
   assert.equal(body.result.ok, true);
   assert.equal(body.result.value.delivered, true);
-  assert.equal(agent.calls[0].method, 'send');
-  assert.equal(agent.calls[0].target, 'next-step', 'RPC 路由默认投递同样是直接投递（steer）');
+  assert.equal(controller.calls.length, 1);
+  assert.equal(controller.calls[0].request.mode, 'steer');
+  assert.deepEqual(agent.calls, []);
 
   // 清理（cordis 语义：effect 注册的 setup 返回 disposer，由 fiber 调用）
   assert.equal(disposed, 0);
@@ -1857,28 +1243,13 @@ test('apply：把通道挂到 webServer（prefix 路由）并在 ctx.effect 里�
   assert.equal(disposed, 1);
 });
 
-test('apply：保留旧 rpc.handle 选项，新版回调只接受已认证的 owner', async () => {
-  const calls = [];
-  const ctx = makeCtx({
-    connection: {
-      rpc: {
-        handle(channel, handler, options) {
-          calls.push({ channel, handler, options });
-          return () => {};
-        },
-      },
-    },
-  });
-  apply(ctx, { env: {} });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].channel, CHANNEL);
-  assert.equal(typeof calls[0].handler, 'function');
-  assert.deepEqual(calls[0].options, { authority: 'loopback' });
-  const handler = calls[0].handler;
-  const signal = new AbortController().signal;
-  assert.equal((await handler(ENDPOINTS.self, {}, signal)).ok, false);
-  assert.equal((await handler(ENDPOINTS.self, {}, signal, { principal: { kind: 'guest' }, signal })).ok, false);
-  assert.equal((await handler(ENDPOINTS.self, {}, signal, { principal: { kind: 'owner' }, signal })).ok, true);
+test('no alternative rpc.handle entry when the authenticated WebServer route is unavailable', () => {
+  for (const webServer of [undefined, { register() { throw new Error('route unavailable'); } }]) {
+    const calls = [];
+    const ctx = makeCtx({ webServer, connection: { rpc: { handle: (...args) => calls.push(args) } } });
+    apply(ctx, { env: {} });
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('apply：webServer.register 返回 Promise<disposer> 时清理仍然幂等可用', async () => {
@@ -1966,35 +1337,3 @@ async function bridgeRoundTrip(route, body, peer) {
   await route.handler(req, res, peer);
   return { status: res.status, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') };
 }
-
-test('消息工厂探测：workspace 源码里解析不到内核包 → 诚实报 fallback，且 ready() 可等待', async () => {
-  const toolkit = makeToolkit(makeCtx({}));
-  const source = await toolkit.ready();
-  assert.ok(source === 'kernel' || source === 'fallback');
-  // workspace 里 profiles/node_modules 不是祖先目录，实测解析不到 → fallback
-  if (source === 'fallback') {
-    assert.equal(messageFactorySource(), 'fallback');
-  }
-});
-
-test('消息工厂可以被外部替换（e2e 强制走内核 createUserMessage 的钩子）', async () => {
-  const target = makeFakeSession({ id: 's-factory', createdAt: 2 });
-  const agent = makeFakeAgent(target, { driveOnEnqueue: true });
-  const ctx = makeCtx({ sessions: [target], agents: [agent], knownSenderIds: ['s-y'] });
-  let seen;
-  useMessageFactory((input) => {
-    seen = input;
-    return fallbackCreateUserMessage(input);
-  });
-  const result = await makeToolkit(ctx).dispatch(ENDPOINTS.send, {
-    targetSessionId: 's-factory',
-    text: 'factory',
-    senderSessionId: 's-y',
-  });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.deepEqual(seen, {
-    content: [{ type: 'text', text: '[由 s-y 发送]\nfactory' }],
-    source: { kind: 'agent-message', form: 'relay', senderSessionId: 's-y' },
-  }, '注入的是 createUserMessage 的入参（含投递层加的署名），role 由工厂补');
-  assert.equal(messageFactorySource(), 'kernel');
-});

@@ -46,7 +46,7 @@ async function main() {
           .flatMap(message => message.content).findLast(block => plans.has(block.text));
         const args = plans.get(prompt?.text)?.shift();
         const block = args
-          ? { type: 'tool-call', id: `probe-${randomUUID()}`, name: 'session_telecom', arguments: JSON.stringify(args) }
+          ? { type: 'tool-call', id: `probe-${randomUUID()}`, name: args.wait ? 'telecom_test_wait' : 'session_telecom', arguments: JSON.stringify(args.wait ? {} : args) }
           : { type: 'text', text: 'test reply ok' };
         yield { type: 'block-end', index: 0, block };
         yield { type: 'finish', reason: { kind: 'stop' } };
@@ -113,7 +113,58 @@ async function main() {
         reports.push({ sessionId, tool: calls[0].data.name, actions: actions.map(a => a.action), resultIsError: false, turnEnd: end.data.reason.kind });
       } finally { release(); await handle.dispose(); }
     }
-    const report = { passed: true, runtime, package: 'dsh-session-telecom', sessions: reports, externalModelCalls: 0 };
+    // Hold a real recipient in a cancellable tool. Queue must not interrupt it.
+    const waiting = Promise.withResolvers();
+    let interrupted = false;
+    const remove = ctx.tools.register(core.defineTool({
+      name: 'telecom_test_wait', host: 'independent', description: 'Offline waiting fixture', parameters: {},
+      output: { schema: { type: 'object', additionalProperties: false, properties: {} }, render: () => [] },
+      async execute(_, exec) {
+        waiting.resolve();
+        await new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('Wake timed out')), 8000);
+          exec.signal.addEventListener('abort', () => {
+            interrupted = true;
+            clearTimeout(timer);
+            reject(exec.signal.reason);
+          }, { once: true });
+        });
+      },
+    }));
+    const session = dir => ctx.agents.create({
+      sessionId: 'fixture-' + randomUUID(), meta: { cwd: path.join(testHome, dir) }, agentOptions: { provider, model },
+    });
+    const receiver = await session('recipient');
+    const sender = await session('sender');
+    const target = receiver.agent;
+    try {
+      const start = 'block ' + randomUUID();
+      plans.set(start, [{ wait: true }]);
+      target.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: start }] }));
+      await Promise.race([waiting.promise, target.whenIdle().then(() => { throw new Error('Fixture ended before waiting'); })]);
+      const send = args => ctx.tools.get('session_telecom').execute(
+        { action: 'send', targetSessionId: target.id, ...args },
+        { agent: sender.agent, signal: new AbortController().signal },
+      );
+      const queued = await send({ text: 'after current turn', mode: 'queue' });
+      assert.equal(queued.ok, true, JSON.stringify(queued));
+      assert.equal(queued.persisted, true);
+      assert.equal(interrupted, false);
+      assert.equal(target.inbox.nextTurn[0].source.rpcId, queued.requestId);
+      const urgent = await send({ text: 'handle urgently', wake: 'tool' });
+      assert.equal(urgent.ok, true, JSON.stringify(urgent));
+      assert.equal(urgent.wakeFired, true, JSON.stringify(urgent));
+      assert.ok(interrupted);
+      await target.whenIdle();
+      const events = target.session.snapshotEvents();
+      const sent = events.filter(e => e.type === 'user/message' && e.data.source?.rpcId).map(e => e.data.source.rpcId);
+      assert.deepEqual(sent, [urgent.requestId, queued.requestId]);
+      const firstEnd = events.findIndex(e => e.type === 'turn/end');
+      assert.equal(events[firstEnd].data.reason.kind, 'completed');
+      assert.ok(events.findIndex(e => e.type === 'user/message' && e.data.source?.rpcId === queued.requestId) > firstEnd);
+      console.log('BUSY_HOST_PASS: queue durable, steer woke the blocked tool, turn completed, both consumed once');
+    } finally { await sender.dispose(); await receiver.dispose(); remove(); }
+    const report = { passed: true, runtime, package: 'dsh-session-telecom', sessions: reports, busyQueueAndWake: true, externalModelCalls: 0 };
     console.log('HOST_SMOKE_PASSED', JSON.stringify(report));
     if (process.env.DSH_TEST_REPORT) fs.writeFileSync(process.env.DSH_TEST_REPORT, JSON.stringify(report, null, 2));
   } finally { await shutdown.shutdown(0); }

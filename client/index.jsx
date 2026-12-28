@@ -1,39 +1,6 @@
 /**
- * dsh-session-telecom · Client 半（浏览器侧）
- *
- * 职责：
- *   1. 在会话行的右键「⋯」菜单里加一行「发送消息到会话…」（order 260）：打开一个模态，
- *      用 sessions/list 选出目标会话、输入文本，经 sessions/send 投递到对方的收件箱。
- *
- * 不再提供「复制会话 ID」菜单行：宿主官方菜单已经自带这一行
- * （@deepseek-ai/dsh-client-ui-workspace@0.2.1-rc.5+/0.2.2-rc.1 的
- *  `SessionIdMenuItem` → locale `menu.sessionId`「复制 Session ID」，动作是
- *  `actions.copySessionId`）。本插件重复注册会让右键菜单变长，2026-11-08 起删除；
- *  原复制实现没有其它消费者，一并移除（需要时用官方那一行）。
- *
- * 依据的真实宿主契约（均已核对源码，不是猜的）：
- *   - 槽位：`sidebar.workspaces.session.menu.item`（kind=list / scope=root）。
- *     0.4 的 dsh-client-ui-workspace 通过 contextMenu.content 注册 SessionMenu，
- *     把 target.value 中的 `{ sessionId, displayTitle }` 传入这个槽位。
- *   - 槽位自带注入 `{ hooks: { menuOpenState: menuOpenStateFactory } }`，
- *     渲染器把 hooks 转成 `useXxx` 形式的 prop，故组件拿到 `useMenuOpenState`：
- *     调用它返回 `[menuOpen, setMenuOpen]`，0.4 调用 setMenuOpen(false) 会触发 dismiss。
- *     —— 见 dsh-client-ui-renderer/lib/client.js 的 renderEntry/ContextualEntry。
- *   - 注册 API：`ctx.slots.inject(key, cb)` + `ctx.slots.register({name, id, order,
- *     locale, registrant}, Component)`；回调只在槽位被声明后执行，卸载时自动回收。
- *   - i18n：`ctx.locale.register(ns, { zh, en })` 返回 disposer；
- *     `entry.locale = ns` 会让渲染器给组件注入 `t` 座位（kit.t），
- *     缺失时 `t(key)` 原样返回 key —— 所以本文件另备中英内联兜底。
- *   - RPC：`ctx.connection.rpc.call(channel, endpoint, payload, signal)`
- *     （信封由框架处理），通道 `/dsh-session-telecom`（单段！见下方常量处说明）。
- *   - 模态挂 `shell.overlay`（由 dsh-client-ui-layout 的 AppFrame 声明为
- *     kind=list / scope=root，见 dsh-client-ui-layout/lib/client.js:617、312）。
- *     菜单行选中后会随菜单一起卸载，所以模态状态必须放模块级 store，
- *     由 overlay 槽位里的常驻组件订阅渲染。
- *
- * 约束：只 import `react`（external），不碰宿主包的深路径，也不 import
- * ui-primitives —— 菜单行/提示/模态全部用原生 DOM + 宿主 CSS 变量自绘，
- * 避免打包期内联失败。
+ * DSH 0.4 closes the session menu after selection. Keep the dialog in shell.overlay
+ * so it survives the menu unmount. Only React is external to the client bundle.
  */
 
 import * as React from 'react';
@@ -110,8 +77,6 @@ const ZH = {
   'dialog.archived': '已归档',
   'dialog.retry': '重试',
   'dialog.semantics': '默认「直接投递」：与内核 agent↔subagent 的 send_message 同一条规则——目标正在运行就在它的下一个 step 领取，空闲就直接为它开启新的一轮；只有选「排队到下一轮」才会等目标整轮结束。冷会话由宿主自动唤醒。',
-  'dialog.channel': '投递通道',
-  'dialog.channel.direct': '（非 prompt 路径）',
   'dialog.costTip': '计费估算只统计非缓存输入和输出，实际费用以账单为准。缓存命中率 = 缓存读取 ÷（非缓存输入 + 缓存读取），不含缓存写入。',
   'dialog.costTotal': '预计计费总量',
   'dialog.costCache': '缓存命中',
@@ -157,8 +122,6 @@ const EN = {
   'dialog.archived': 'archived',
   'dialog.retry': 'Retry',
   'dialog.semantics': 'By default the message is delivered directly, following the same rule as the kernel send_message between an agent and a subagent: a working target receives it at its next step, an idle target starts a new turn with it. "Queue for next turn" waits for the target to finish its whole turn. A cold target is woken up by the host.',
-  'dialog.channel': 'Delivery channel',
-  'dialog.channel.direct': ' (not the prompt path)',
   'dialog.costTip': 'This estimate counts uncached input and output tokens. Check your bill for actual charges. Cache hit rate = cache reads ÷ (uncached input + cache reads), excluding cache writes.',
   'dialog.costTotal': 'Estimated billable total',
   'dialog.costCache': 'cache hit',
@@ -286,10 +249,6 @@ const CSS = `
 .dstk-dialog-foot {
   display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 16px;
   border-top: .5px solid var(--dsw-alias-border-l2, #e5e7eb);
-}
-.dstk-channel {
-  margin-right: auto; font-size: 11px; line-height: 16px;
-  color: var(--dsw-alias-label-caption, #9ca3af); overflow-wrap: anywhere;
 }
 .dstk-field-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4b5563); }
 .dstk-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -822,7 +781,7 @@ function SendMessageDialog(props) {
   const { rpc, t, initialTargetId, initialTargetTitle, initialSenderId } = props;
   const [phase, setPhase] = React.useState('loading'); // loading | ready | failed
   const [sessions, setSessions] = React.useState([]);
-  // 发信方候选：先用"右键那一行"的 id，等 self/info 回来若给了 id 就优先用宿主的。
+  // 用 sessions/list 返回的现存会话核对发信方。
   const [selfSessionId, setSelfSessionId] = React.useState(
     typeof initialSenderId === 'string' && initialSenderId.length > 0 ? initialSenderId : null,
   );
@@ -835,7 +794,6 @@ function SendMessageDialog(props) {
   const [mode, setMode] = React.useState('steer');
   const [sending, setSending] = React.useState(false);
   const [sendError, setSendError] = React.useState('');
-  const [channel, setChannel] = React.useState(null);
   const textareaRef = React.useRef(null);
 
   // 拉会话列表；宿主 ok:false 或连接异常都落到「宿主未就绪」错误态。
@@ -865,22 +823,6 @@ function SendMessageDialog(props) {
         setSessions([]);
         setListError(explainRpcError(error, t));
         setPhase('failed');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadSeq, rpc]);
-
-  // 排障用：问一下宿主当前生效的投递通道（self/info 还没落地时静默，不影响主流程）。
-  React.useEffect(() => {
-    let cancelled = false;
-    Promise.resolve()
-      .then(() => callRpc(rpc, 'self/info', {}))
-      .then((value) => {
-        if (!cancelled) setChannel(value !== null && typeof value === 'object' ? value : null);
-      })
-      .catch(() => {
-        if (!cancelled) setChannel(null);
       });
     return () => {
       cancelled = true;
@@ -923,11 +865,6 @@ function SendMessageDialog(props) {
   const targetTitle = targetRow !== null && typeof targetRow.title === 'string' && targetRow.title.length > 0
     ? targetRow.title
     : (typeof initialTargetTitle === 'string' && initialTargetTitle.length > 0 ? initialTargetTitle : '');
-  const delivery = channel !== null && typeof channel.delivery === 'string' ? channel.delivery : '';
-  const channelText = delivery === ''
-    ? ''
-    : `${pickLabel(t, 'dialog.channel', '投递通道')}：${delivery}${channel.promptPath === false ? pickLabel(t, 'dialog.channel.direct', '（非 prompt 路径）') : ''}`;
-
   // 行和合计沿用同一统计口径，缓存写入不参与命中率计算。
   const costTip = pickLabel(t, 'dialog.costTip', ZH['dialog.costTip']);
   const costText = (() => {
@@ -959,7 +896,7 @@ function SendMessageDialog(props) {
       setSending(true);
       setSendError('');
       const title = targetTitle !== '' ? targetTitle : targetId;
-      // 修 bug：`self/info` 的 sessionId 来自宿主环境的 DSH_SESSION_ID 兜底，它不保证就是
+      // 修 bug：会话清单中的 selfSessionId 来自宿主环境的 DSH_SESSION_ID 兜底，它不保证就是
       // 「当前这个会话」。只有当这个 id 确实在会话清单里出现时才拿它当发信方，否则宁可
       // 不带 relay 标记（宿主侧还有第二道校验，两边都不许造出"来自陌生会话"的假来源）。
       const senderCandidate = typeof selfSessionId === 'string' && sessions.some((row) => row?.id === selfSessionId)
@@ -1182,7 +1119,6 @@ function SendMessageDialog(props) {
         </div>
 
         <div className="dstk-dialog-foot">
-          {channelText !== '' && <span className="dstk-channel">{channelText}</span>}
           {costText !== '' && <span className="dstk-channel" title={costTip}>{costText}</span>}
           <button type="button" className="dstk-btn dstk-btn-ghost" onClick={close}>
             {pickLabel(t, 'dialog.cancel', '取消')}

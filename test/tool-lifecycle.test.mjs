@@ -52,3 +52,46 @@ test('incompatible host helper disables only the model tool', async () => {
   assert.equal(c.registrations.length, 0);
   assert.match(c.warnings[0].message, /defineTool/);
 });
+
+test('both tools are removed exactly once, including partial installation failures', () => {
+  const c = context();
+  registerSessionTelecomTool(c.ctx, { ctx: c.ctx, restart: {} }, spec => spec, { onWarn: c.warn });
+  assert.deepEqual(c.registrations.map(tool => tool.name), ['session_telecom', 'session_telecom_restart']);
+  c.stop();
+  c.stop();
+  assert.equal(c.removed, 2);
+  assert.deepEqual(c.warnings, []);
+
+  const failed = context();
+  registerSessionTelecomTool(failed.ctx, { ctx: failed.ctx, restart: {} }, spec => {
+    if (spec.name === 'session_telecom_restart') throw new Error('invalid restart schema');
+    return spec;
+  }, { onWarn: failed.warn });
+  assert.match(failed.warnings[0].message, /invalid restart schema/);
+  assert.equal(failed.registrations[0].name, 'session_telecom');
+  assert.equal(failed.removed, 0);
+  failed.stop();
+  assert.equal(failed.removed, 1);
+});
+
+test('registered tool uses configured delivery and never substitutes a guessed caller', async () => {
+  const c = context();
+  const wake = {};
+  const signal = new AbortController().signal;
+  const toolkit = {
+    ctx: c.ctx, wake,
+    async deliver(scope, payload, options) {
+      assert.equal(scope, c.ctx);
+      assert.equal(payload.senderSessionId, null);
+      assert.equal(payload.senderPrefix, false);
+      assert.equal(options.signal, signal);
+      assert.equal(options.wakeRegistry, wake);
+      return { delivered: true, live: true, messageId: 'only-route' };
+    },
+    sendMessage() { assert.fail('no UI caller fallback'); },
+  };
+  registerSessionTelecomTool(c.ctx, toolkit, spec => spec, { senderPrefix: false });
+  const receipt = await c.registrations[0].execute({ action: 'send', targetSessionId: 'target', text: 'test' }, { signal });
+  assert.equal(receipt.messageId, 'only-route');
+  c.stop();
+});

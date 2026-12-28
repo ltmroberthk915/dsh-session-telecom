@@ -8,11 +8,12 @@
 //   - 只处理工具调用：不中止整轮、不伪造结果、拿不到 inbox 投影时绝不 abort。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { deliverToSession } from '../lib/deliver.js';
 import { createWakeRegistry, normalizeWakeMode, DEFAULT_WAKE_TTL_MS } from '../lib/wake.js';
 import { SESSION_TELECOM_WAKE_MODES } from '../lib/api.js';
 
@@ -178,7 +179,7 @@ test('目标空闲 / 冷会话 / 自己发给自己：都不登记、不打断',
     registry.request({ targetSessionId: 's-idle', senderSessionId: 's-idle', requestId: 'r1' }),
     { armed: false, fired: false, reason: 'self' },
   );
-  // 没有身份（既没 requestId 也没 messageId）不登记
+  // 没有 prompt requestId 不登记
   assert.deepEqual(registry.request({ targetSessionId: 's-idle' }), { armed: false, fired: false, reason: 'no-identity' });
   assert.equal(registry.pendingCount(), 0);
   void middleware;
@@ -229,17 +230,21 @@ test('消息已不在 inbox（discarded）时，request 当场丢弃、不 abort
   await run;
 });
 
-test('messageId 匹配（自研 agents 路径）', async () => {
-  const message = makeMessage({ id: 'msg-42' });
-  const target = makeAgent('s-target', { nextStep: [message] });
+test('an old messageId or a foreign source cannot interrupt a tool', async () => {
+  const foreign = { id: 'msg-42', source: { kind: 'agent-message', rpcId: 'untrusted' } };
+  const target = makeAgent('s-target', { nextStep: [foreign, makeMessage({ rpcId: 'other' })] });
   const { ctx, middleware } = makeCtx({ agents: [target] });
-  const registry = createWakeRegistry(ctx, {});
-  registry.install();
-  const mw = middleware();
+  const registry = createWakeRegistry(ctx);
+  const dispose = registry.install();
   const exec = { agent: target, signal: new AbortController().signal, name: 'pwsh' };
-  const run = runTool(mw, exec);
-  assert.deepEqual(registry.request({ targetSessionId: 's-target', messageId: 'msg-42' }), { armed: true, fired: true });
-  await assert.rejects(run, /needs this step to end/);
+  const run = runTool(middleware(), exec);
+  assert.deepEqual(registry.request({ targetSessionId: target.id, messageId: foreign.id }),
+    { armed: false, fired: false, reason: 'no-identity' });
+  assert.equal(registry.request({ targetSessionId: target.id, requestId: 'untrusted' }).fired, false);
+  await run;
+  assert.equal(exec.signal.aborted, false);
+  assert.equal(registry.pendingCount(), 0);
+  dispose();
 });
 
 test('agent 销毁时清掉登记；dispose 幂等且摘掉中间件', () => {
@@ -267,12 +272,47 @@ test('enabled:false 时完全不动（profile 级禁用开关）', () => {
   assert.equal(DEFAULT_WAKE_TTL_MS, 5 * 60 * 1000);
 });
 
+test('accepted controller input wakes the blocked tool by request identity only', async () => {
+  const target = makeAgent('target');
+  const { ctx, middleware } = makeCtx({ agents: [target] });
+  const controller = {
+    async prompt(request, signal) {
+      assert.equal(request.sessionId, target.id);
+      assert.equal(signal.aborted, false);
+      target.inbox.nextStep.push(makeMessage({ id: 'host-id', rpcId: request.requestId }));
+      return { accepted: true };
+    },
+  };
+  const wakeRegistry = createWakeRegistry(ctx);
+  const dispose = wakeRegistry.install();
+  try {
+    const caller = new AbortController();
+    const exec = { agent: target, signal: caller.signal, name: 'blocking' };
+    const blocked = runTool(middleware(), exec);
+    const interrupted = assert.rejects(blocked, /needs this step to end/);
+    const result = await deliverToSession(ctx,
+      { targetSessionId: target.id, text: 'hello', wake: 'tool', requestId: 'request-key' },
+      { sessionController: controller, wakeRegistry });
+    await interrupted;
+    assert.equal(result.wakeArmed, true);
+    assert.equal(result.wakeFired, true);
+    assert.equal(result.delivered, true);
+    assert.equal(result.requestId, 'request-key');
+    assert.equal(caller.signal.aborted, false);
+    assert.equal(target.inbox.nextStep.length, 1);
+  } finally {
+    dispose();
+  }
+});
+
 test('real Cordis tools/execute cancels the tool body without cancelling its caller', async t => {
   const kernel = process.env.DSH_KERNEL_ROOT ?? join(homedir(), '.dsh', 'profiles', 'node_modules');
   const entry = (pkg, file = 'index.js') => join(kernel, '@deepseek-ai', pkg, 'lib', file);
   if (!['cordis', 'dsh-tools', 'dsh-agent'].every(pkg => existsSync(entry(pkg)))) {
     return t.skip('Optional host Cordis, tools and agent runtime unavailable');
   }
+  const pkg = JSON.parse(readFileSync(join(kernel, '@deepseek-ai/dsh-tools/package.json'), 'utf8'));
+  if (!/^0\.4\./.test(pkg.version)) return t.skip('Requires the DSH 0.4 tool runtime');
   const { Context } = await import(pathToFileURL(entry('cordis')).href);
   const { ToolRuntime, defineTool } = await import(pathToFileURL(entry('dsh-tools')).href);
   const { agentEvents } = await import(pathToFileURL(entry('dsh-agent')).href);
@@ -284,12 +324,8 @@ test('real Cordis tools/execute cancels the tool body without cancelling its cal
     ctx.provide('agents', { get: id => id === agent.id ? agent : undefined });
     ctx.provide('systemPrompt', { tools() {} });
     const tools = new ToolRuntime(ctx);
-    let batch = false;
-    if (typeof tools.setRoot === 'function') {
-      const pipeline = await import(pathToFileURL(entry('dsh-tools', 'pipeline.js')).href);
-      tools.setRoot(new pipeline.NativeToolRegistry());
-      batch = typeof pipeline.executeToolBatch === 'function';
-    }
+    const { NativeToolRegistry } = await import(pathToFileURL(entry('dsh-tools', 'pipeline.js')).href);
+    tools.setRoot(new NativeToolRegistry());
     wake.install();
     let outcome;
     tools.register(defineTool({
@@ -303,9 +339,7 @@ test('real Cordis tools/execute cancels the tool body without cancelling its cal
     }));
     const call = { type: 'tool-call', id: 'probe', name: 'wake_probe', arguments: '{}' };
     const input = { agent, signal: caller.signal };
-    const result = batch
-      ? (await tools.execute({ ...input, calls: [call] })).results[0].result
-      : await tools.execute({ ...input, name: call.name, callId: call.id, arguments: {} });
+    const result = (await tools.execute({ ...input, calls: [call] })).results[0].result;
     assert.deepEqual(outcome, { armed: true, fired: true });
     assert.equal(result.isError, true);
     assert.match(result.error.message, /needs this step to end|tool call aborted/i);

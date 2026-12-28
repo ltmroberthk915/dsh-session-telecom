@@ -46,3 +46,27 @@ test('real host backend reads every zstd frame from its configured root', async 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('default summary bounds both sections, preserving UTF-8, explicit limits and full tail/raw detail', async () => {
+  const id = 'summary-budget';
+  const text = '完整回答🚀'.repeat(740);
+  const events = [
+    { type: 'user/message', seq: 0, data: { content: [{ type: 'text', text: '保留最新指令' }] } },
+    { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text }] } } },
+  ];
+  const ctx = { sessions: { get: () => ({ header: { id }, snapshotEvents: () => events }) } };
+  const reader = createSessionReader(ctx);
+  const summary = await reader.read({ sessionId: id });
+  assert.equal(summary.truncated, true);
+  assert.ok(Buffer.byteLength(summary.text) <= 4096);
+  assert.match(summary.text, /完整回答🚀.*…/);
+  assert.match(summary.text, /保留最新指令/);
+  assert.ok(!summary.text.includes('�'));
+  const full = await createSessionReader(ctx, { maxReadBytes: 24 * 1024 }).read({ sessionId: id });
+  assert.equal(full.truncated, false);
+  assert.ok(full.text.includes(text));
+  const tail = await reader.read({ sessionId: id, mode: 'tail', last: 1 });
+  assert.ok(tail.text.endsWith(text));
+  const raw = await reader.read({ sessionId: id, mode: 'raw', last: 1 });
+  assert.deepEqual(JSON.parse(raw.text), events[1]);
+});

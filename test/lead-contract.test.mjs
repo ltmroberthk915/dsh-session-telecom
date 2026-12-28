@@ -65,6 +65,10 @@ test('lib/index.js 暴露 host 插件三件套（name / inject / apply）', asyn
   assert.ok(Array.isArray(mod.inject), 'inject 必须是服务名数组（cordis 用它等待依赖就绪）');
   assert.ok(mod.inject.every((item) => typeof item === 'string'));
   assert.equal(typeof mod.apply, 'function');
+  assert.deepEqual(mod.inject, ['sessions', 'agents', 'webServer']);
+  assert.equal('buildRelayMessage' in mod, false);
+  assert.equal('useMessageFactory' in mod, false);
+  assert.equal('normalizeDeliveryStrategy' in mod, false);
 });
 
 test('client/client.js 是模块系统要求的 __ModuleLoader__.load 包装', async (t) => {

@@ -25,7 +25,7 @@ function liveContext(logEvents = events) {
 test('read gets the source answer without messaging or awakening it; tail/raw preserve the latest events', async () => {
   const ctx = liveContext();
   ctx.agents = { resume() { assert.fail('read must not awaken an agent'); } };
-  ctx.sessionQuery = { readSession() { assert.fail('live reads must not touch persistence'); } };
+  ctx.sessionQuery = { observeSession() { assert.fail('live reads must not touch persistence'); } };
   const kit = createSessionTelecom(ctx, { env: {}, logger: quiet });
   const result = await kit.dispatch('sessions/read', { sessionId: header.id, last: 1 });
   assert.equal(result.ok, true);
@@ -85,13 +85,14 @@ test('cold observations request no projections and release the lease, including 
   assert.equal(closed, 2);
 });
 
-test('metadata-only observations fall back to the older readSession API and release their lease', async () => {
+test('missing events reject the read without a legacy retry and release the lease', async () => {
   let closed = false;
   const reader = createSessionReader({ sessionQuery: {
     observeSession: async () => ({ header, [Symbol.dispose]() { closed = true; } }),
-    readSession: async () => { assert.equal(closed, true); return { session: header, events }; },
+    readSession: async () => assert.fail('0.4 must not retry through the legacy API'),
   } });
-  assert.match((await reader.read({ sessionId: header.id })).text, /验收图片/);
+  await assert.rejects(reader.read({ sessionId: header.id }), { code: 'session/read-unavailable' });
+  assert.equal(closed, true);
 });
 
 test('persistence fallback opens only a read handle and closes it after success or failure', async () => {
@@ -135,7 +136,7 @@ test('read validates arguments before I/O and reports unavailable hosts without 
   assert.equal((await kit.dispatch('sessions/read', { sessionId: 's' })).error.code, 'session/read-unavailable');
   const signal = AbortSignal.abort();
   assert.equal((await kit.dispatch('sessions/read', { sessionId: 's' }, signal)).error.code, 'cancelled');
-  const mismatch = createSessionReader({ sessionQuery: { readSession: async () => ({ header: { id: 'wrong' }, events }) } });
+  const mismatch = createSessionReader({ sessionQuery: { observeSession: async () => ({ header: { id: 'wrong' }, events, [Symbol.dispose]() {} }) } });
   await assert.rejects(mismatch.read({ sessionId: header.id }), { code: 'gateway/internal' });
 });
 
@@ -157,7 +158,7 @@ test('UTF-8 output bounds preserve characters and both summary sections; raw kee
 test('list adds cwd/activity/preview using live memory, without reading cold histories', async () => {
   const ctx = liveContext();
   ctx.sessionQuery = { listSessions: async () => [{ header, live: true }, { header: { ...header, id: 'cold' }, live: false }],
-    readSession() { assert.fail('list must not read cold logs'); } };
+    observeSession() { assert.fail('list must not read cold logs'); } };
   const registry = createSessionRegistry(ctx);
   const rows = (await registry.list()).sessions;
   assert.equal(rows[0].cwd, header.cwd);

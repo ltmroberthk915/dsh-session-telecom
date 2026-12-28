@@ -93,8 +93,6 @@ var ZH = {
   "dialog.archived": "已归档",
   "dialog.retry": "重试",
   "dialog.semantics": "默认「直接投递」：与内核 agent↔subagent 的 send_message 同一条规则——目标正在运行就在它的下一个 step 领取，空闲就直接为它开启新的一轮；只有选「排队到下一轮」才会等目标整轮结束。冷会话由宿主自动唤醒。",
-  "dialog.channel": "投递通道",
-  "dialog.channel.direct": "（非 prompt 路径）",
   "dialog.costTip": "计费估算只统计非缓存输入和输出，实际费用以账单为准。缓存命中率 = 缓存读取 ÷（非缓存输入 + 缓存读取），不含缓存写入。",
   "dialog.costTotal": "预计计费总量",
   "dialog.costCache": "缓存命中",
@@ -139,8 +137,6 @@ var EN = {
   "dialog.archived": "archived",
   "dialog.retry": "Retry",
   "dialog.semantics": 'By default the message is delivered directly, following the same rule as the kernel send_message between an agent and a subagent: a working target receives it at its next step, an idle target starts a new turn with it. "Queue for next turn" waits for the target to finish its whole turn. A cold target is woken up by the host.',
-  "dialog.channel": "Delivery channel",
-  "dialog.channel.direct": " (not the prompt path)",
   "dialog.costTip": "This estimate counts uncached input and output tokens. Check your bill for actual charges. Cache hit rate = cache reads ÷ (uncached input + cache reads), excluding cache writes.",
   "dialog.costTotal": "Estimated billable total",
   "dialog.costCache": "cache hit",
@@ -252,10 +248,6 @@ var CSS = `
 .dstk-dialog-foot {
   display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 16px;
   border-top: .5px solid var(--dsw-alias-border-l2, #e5e7eb);
-}
-.dstk-channel {
-  margin-right: auto; font-size: 11px; line-height: 16px;
-  color: var(--dsw-alias-label-caption, #9ca3af); overflow-wrap: anywhere;
 }
 .dstk-field-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #4b5563); }
 .dstk-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -674,7 +666,6 @@ function SendMessageDialog(props) {
   const [mode, setMode] = React.useState("steer");
   const [sending, setSending] = React.useState(false);
   const [sendError, setSendError] = React.useState("");
-  const [channel, setChannel] = React.useState(null);
   const textareaRef = React.useRef(null);
   React.useEffect(() => {
     let cancelled = false;
@@ -697,17 +688,6 @@ function SendMessageDialog(props) {
       setSessions([]);
       setListError(explainRpcError(error, t));
       setPhase("failed");
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadSeq, rpc]);
-  React.useEffect(() => {
-    let cancelled = false;
-    Promise.resolve().then(() => callRpc(rpc, "self/info", {})).then((value) => {
-      if (!cancelled) setChannel(value !== null && typeof value === "object" ? value : null);
-    }).catch(() => {
-      if (!cancelled) setChannel(null);
     });
     return () => {
       cancelled = true;
@@ -743,8 +723,6 @@ function SendMessageDialog(props) {
   }, [sessions, query]);
   const targetRow = sessions.find((row) => row?.id === targetId) ?? null;
   const targetTitle = targetRow !== null && typeof targetRow.title === "string" && targetRow.title.length > 0 ? targetRow.title : typeof initialTargetTitle === "string" && initialTargetTitle.length > 0 ? initialTargetTitle : "";
-  const delivery = channel !== null && typeof channel.delivery === "string" ? channel.delivery : "";
-  const channelText = delivery === "" ? "" : `${pickLabel(t, "dialog.channel", "投递通道")}：${delivery}${channel.promptPath === false ? pickLabel(t, "dialog.channel.direct", "（非 prompt 路径）") : ""}`;
   const costTip = pickLabel(t, "dialog.costTip", ZH["dialog.costTip"]);
   const costText = (() => {
     try {
@@ -935,7 +913,7 @@ ${row.cwd}` : ""}`,
         },
         onKeyDown: onTextKeyDown
       }
-    ), /* @__PURE__ */ React.createElement("div", { className: "dstk-muted" }, pickLabel(t, "dialog.semantics", "默认「直接投递」：与内核 agent↔subagent 的 send_message 同一条规则——目标正在运行就在它的下一个 step 领取，空闲就直接为它开启新的一轮；只有选「排队到下一轮」才会等目标整轮结束。冷会话由宿主自动唤醒。")), sendError !== "" && /* @__PURE__ */ React.createElement("div", { className: "dstk-error", role: "alert" }, sendError)), /* @__PURE__ */ React.createElement("div", { className: "dstk-dialog-foot" }, channelText !== "" && /* @__PURE__ */ React.createElement("span", { className: "dstk-channel" }, channelText), costText !== "" && /* @__PURE__ */ React.createElement("span", { className: "dstk-channel", title: costTip }, costText), /* @__PURE__ */ React.createElement("button", { type: "button", className: "dstk-btn dstk-btn-ghost", onClick: close }, pickLabel(t, "dialog.cancel", "取消")), /* @__PURE__ */ React.createElement("button", { type: "button", className: "dstk-btn dstk-btn-primary", disabled: sending, onClick: submit }, sending ? pickLabel(t, "dialog.sending", "投递中…") : pickLabel(t, "dialog.send", "发送"))))
+    ), /* @__PURE__ */ React.createElement("div", { className: "dstk-muted" }, pickLabel(t, "dialog.semantics", "默认「直接投递」：与内核 agent↔subagent 的 send_message 同一条规则——目标正在运行就在它的下一个 step 领取，空闲就直接为它开启新的一轮；只有选「排队到下一轮」才会等目标整轮结束。冷会话由宿主自动唤醒。")), sendError !== "" && /* @__PURE__ */ React.createElement("div", { className: "dstk-error", role: "alert" }, sendError)), /* @__PURE__ */ React.createElement("div", { className: "dstk-dialog-foot" }, costText !== "" && /* @__PURE__ */ React.createElement("span", { className: "dstk-channel", title: costTip }, costText), /* @__PURE__ */ React.createElement("button", { type: "button", className: "dstk-btn dstk-btn-ghost", onClick: close }, pickLabel(t, "dialog.cancel", "取消")), /* @__PURE__ */ React.createElement("button", { type: "button", className: "dstk-btn dstk-btn-primary", disabled: sending, onClick: submit }, sending ? pickLabel(t, "dialog.sending", "投递中…") : pickLabel(t, "dialog.send", "发送"))))
   );
 }
 function apply(ctx) {

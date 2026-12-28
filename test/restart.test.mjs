@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRestartControl } from '../lib/restart.js';
 import { createRestartTool } from '../lib/tool.js';
 import { windowsDesktopRuntime } from '../lib/restart-windows.js';
-import { restartHooks, shellRestartIntent } from '../lib/restart-triggers.js';
+import { restartHooks, restartGuidance } from '../lib/restart-triggers.js';
 
 const signal = () => new AbortController().signal;
 
@@ -370,6 +370,23 @@ test('accepted input with a lost ACK is read from the original inbox and flushed
   assert.ok(!existsSync(f.file));
 });
 
+test('a durable receipt that appears during model validation only needs a flush', async t => {
+  const f = trackedTurn(t);
+  f.open();
+  const rpcId = await f.old.request(f.exec, 'verify');
+  f.end({ kind: 'completed' });
+  f.ctx.llm.resolveCallConfig = async () => {
+    f.emit('user/message', { source: { kind: 'user', rpcId } });
+    f.emit('turn/start', { turn: 2 });
+  };
+  let flushes = 0;
+  f.ctx.sessions.flush = async () => { flushes++; return true; };
+  await f.control('new').recover(signal());
+  assert.equal(f.prompts.length, 0);
+  assert.equal(flushes, 1);
+  assert.ok(!existsSync(f.file) && !existsSync(f.failure));
+});
+
 test('an ambiguous admission with no durable input reuses exactly the same request ID', async t => {
   const f = fixture(t);
   const id = await f.old.request(f.exec, 'verify');
@@ -509,7 +526,11 @@ test('closing, timing out or losing the dialog cannot start or queue a later res
 test('one-time approval permits exactly the named active peers and still waits for the caller', async t => {
   const f = fixture(t);
   f.peer.session = { header: { id: f.peer.id } };
-  f.ctx.sessionProjections = { cachedSnapshot: () => ({ values: { title: 'Build docs' } }) };
+  f.ctx.sessionProjections = { getProjections(session, keys) {
+    assert.equal(session, f.peer.session);
+    assert.deepEqual(keys, ['title']);
+    return { values: { title: 'Build docs' } };
+  } };
   f.ctx.jobs.list = id => id === f.peer.id ? [{ id: 'owned-job', status: 'stopping' }] : [];
   const seen = [];
   const control = f.control('old', { confirmBusy: peers => { seen.push(peers); return true; } });
@@ -573,13 +594,17 @@ test('shell and structured restart signals return the task to the model to write
   const runtime = { desktopPid: 222, hostPid: 333, executable };
   const shell = command => ({ name: 'bash', agent: {}, arguments: { command } });
   const pair = 'Stop-Process -Id 222 -Force; Start-Process "' + executable + '"';
-  assert.equal(await shellRestartIntent(shell(pair), runtime), 'restart');
-  assert.equal(await shellRestartIntent(shell('taskkill /F /PID 333'), runtime), 'guard');
-  assert.equal(await shellRestartIntent(shell('build; ' + pair), runtime), 'guard');
-  for (const command of ['echo \'' + pair + '\'', '# ' + pair, 'Stop-Process -Id 999', 'Start-Process "' + executable + '"']) {
-    assert.equal(await shellRestartIntent(shell(command), runtime), undefined);
-  }
   const hooks = restartHooks(runtime);
+  const invoke = command => hooks.execute(shell(command), () => 'pass');
+  for (const command of [pair, 'taskkill /F /PID 333', 'build; ' + pair, 'kill -9 222',
+    'pwsh -NoProfile -Command "Stop-Process -Id 333"', 'Get-Process -Name "DeepSeek Harness" | Stop-Process']) {
+    await assert.rejects(invoke(command), /session_telecom_restart/);
+  }
+  for (const command of ["echo '" + pair + "'", '# ' + pair, 'Stop-Process -Id 999', 'Start-Process "' + executable + '"']) {
+    assert.equal(await invoke(command), 'pass');
+  }
+  assert.equal(restartGuidance.order, 'TOOL_SESSION_QUERY');
+  assert.match(restartGuidance.text, /session_telecom_restart.*text.*installerPid/);
   const allow = async () => ({ kind: 'accept' });
   const exec = { name: 'plugin_manager', agent: {}, arguments: { action: 'install_bundle' } };
   const value = JSON.stringify({ application: 'restart-required', restartReason: 'host-module' });
@@ -605,8 +630,11 @@ test('shell and structured restart signals return the task to the model to write
   assert.ok(hint.content[0].text.includes(meta.dshRestart.text));
   const replaced = await hooks.postExecute(other, { ...result, meta }, async () => ({ kind: 'accept', value: 'changed' }));
   assert.equal(replaced.value, 'changed');
-  assert.match(replaced.additionalContexts[0].content[0].text, /session_telecom_restart/);
-  await assert.rejects(hooks.execute(shell(pair), () => assert.fail('raw command ran')), /session_telecom_restart/);
+  const [reminder] = replaced.additionalContexts;
+  assert.equal(reminder.role, 'user');
+  assert.equal(reminder.source.kind, 'runtime-context');
+  assert.match(reminder.content[0].text, /session_telecom_restart/);
+  for (const item of [reminder, reminder.source, reminder.content, reminder.content[0]]) assert.ok(Object.isFrozen(item));
 });
 
 test('the Windows pwsh tool guards the incident command and leaves quoted examples and unrelated PIDs alone',
